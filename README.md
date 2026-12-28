@@ -29,6 +29,457 @@ called done, investigates a regression or failed fix, needs model/cost
 assignment or a choice between a cheap worker and a strong reviewer, or needs a
 verified handoff report. Trivial one-line fixes should skip the full workflow.
 
+## Detailed workflow diagrams
+
+These diagrams and tables expand every stage of `reliable-swarm-workflow` so a
+reader can execute the full workflow without opening the skill. Every diagram is
+inline Mermaid (no external images), provider-agnostic, and contains no fixed
+model names or prices. Replace placeholder commands such as
+`<project test command>` with the repository's real documented command.
+
+Jump to: [Master end-to-end](#master-end-to-end-workflow) ·
+[Swarm topology](#swarm-topology) · [Acceptance gates](#acceptance-gate-flow) ·
+[Review and failed-fix sequence](#review-consensus-and-failed-fix-sequence) ·
+[Model and cost routing](#model-and-cost-routing-decision-tree) ·
+[Stage checklists](#stage-by-stage-checklists-and-commands) ·
+[Final report](#final-report-and-handoff-template)
+
+### Master end-to-end workflow
+
+```mermaid
+flowchart TD
+  START["Task received"] --> TRIAGE{"Trivial: one-line answer, typo, or single obvious fix?"}
+  TRIAGE -- "Yes" --> MIN["Minimal check or direct fix; no swarm overhead"] --> DONE["Done; report what was actually checked"]
+  TRIAGE -- "No or unsure" --> ASSESS["Assess risk x uncertainty x blast radius vs cost"]
+
+  subgraph PLAN["Stage 1: Plan, split, contract"]
+    ASSESS --> SHAPE{"Risk, size, and blast radius"}
+    SHAPE -- "Small single file" --> S1["1 worker plus 1 reviewer; lead may review"]
+    SHAPE -- "Multi-file feature" --> S2["Lead plus 2-4 workers on disjoint units plus reviewer"]
+    SHAPE -- "High-risk or shared target" --> S3["Lead plus single owner per shared resource plus independent verifier"]
+    S1 --> TIER["Pick model tier per role from risk x uncertainty x blast radius vs cost"]
+    S2 --> TIER
+    S3 --> TIER
+    TIER --> CONTRACT["Lead writes contract before any delegation"]
+    CONTRACT --> CF["Contract: goal and non-goals; interfaces; file and resource ownership; acceptance commands and thresholds; stop conditions; rollback; per-worker budget; report format"]
+    CF --> SPLIT["Split into independently verifiable units with one-line deliverables and checks"]
+    SPLIT --> OWN["Ownership by file or resource, never by topic"]
+    OWN --> ISO["Choose isolation: worktree or branch, tree copy, or shared workspace with disjoint files"]
+    ISO --> RO["Mark read-only roles explicitly: read-only, do not modify any file"]
+    RO --> DEP["Order dependencies or freeze the shared interface before start"]
+    DEP --> LOCK["Shared resource single-writer lock: device, rig, cache, dataset; others read-only, no access"]
+    LOCK --> STALE["Stale-task hygiene: close obsolete pending and in-progress tasks; confirm worker picked up the new task, else stop and respawn"]
+  end
+
+  subgraph DELEG["Stage 2: Delegate and monitor"]
+    STALE --> PACKET["Delegation packet with 8 fields in order"]
+    PACKET --> P1["1 Goal and non-goals"]
+    P1 --> P2["2 Owned files and forbidden files and actions"]
+    P2 --> P3["3 Read-first references: exact files, logs, specs, commands"]
+    P3 --> P4["4 Environment, model, and tool assumptions"]
+    P4 --> P5["5 Deliverables and exact file locations or artifacts"]
+    P5 --> P6["6 Verification commands, expected results, thresholds, and stop condition"]
+    P6 --> P7["7 Budget and stop rule: max tool calls or time box, then stop and report"]
+    P7 --> P8["8 Final message limit, for example under 200 words with verified and unverified split"]
+    P8 --> POST["Post-spawn checks"]
+    POST --> C1["Confirm task is assigned and actually active"]
+    C1 --> C2["Monitor progress, not only initial acknowledgement"]
+    C2 --> C3{"Stalled?"}
+    C3 -- "Waiting on long command" --> C2
+    C3 -- "No activity for several minutes" --> NUDGE["Nudge to report and finish"] --> C4{"Still stuck?"}
+    C4 -- "Yes" --> RESPAWN["Stop and respawn with tighter task; preserve partial artifacts as evidence"] --> C2
+    C4 -- "No" --> C2
+    C3 -- "No" --> VERIFYF["Verify delivered files exist before trusting text summary"]
+  end
+
+  subgraph EXEC["Stage 3: Execution rules"]
+    VERIFYF --> INV["Investigate before changing: read relevant source, logs, docs"]
+    INV --> BASE["Reproduce baseline; freeze inputs, artifacts, versions"]
+    BASE --> REV["Small reversible steps: copy, branch, stash, or patch with known undo"]
+    REV --> SURG["Surgical edits with unique context; never bulk rewrite files with scripts"]
+    SURG --> ONE["One variable at a time; keep all else fixed"]
+    ONE --> EVID["Evidence before claims; only a rerunnable command counts as verified"]
+    EVID --> PRES["Preserve existing behavior, comments, and prior fixes; read the full diff"]
+    PRES --> STOPFAIL{"New failure or contamination?"}
+    STOPFAIL -- "Yes" --> SAVE["Stop long run or build; save evidence; never hide failures or silence output"]
+    STOPFAIL -- "No" --> BOUND["Bounded reads; cap loops; inspect large logs in chunks; no secrets in output"]
+  end
+
+  subgraph REVW["Stage 4: Independent review and consensus"]
+    REVIEW["Reviewer reads raw diff, source, and evidence, not only the worker summary"]
+    SAVE --> REVIEW
+    BOUND --> REVIEW
+    REVIEW --> INVALID{"Invalid review: only looks good, ignores diff, accepts unrun test, or dismisses claim without evidence?"}
+    INVALID -- "Yes" --> REJECT["Reject invalid review and redo with concrete testable claims"] --> REVIEW
+    INVALID -- "No" --> CLAIMS["Reviewer raises concrete claims: file:line, observed behavior, log excerpt, hypothesis"]
+    CLAIMS --> AUTH["Author responds independently first: agree or refute each point with evidence; state uncertainty"]
+    AUTH --> SMALL["If disagreement remains, run the smallest decisive check, not rank"]
+    SMALL --> CONSENSUS{"Consensus reached?"}
+    CONSENSUS -- "No" --> OPEN["Mark item OPEN or BLOCKED, never PASS or fixed"]
+    CONSENSUS -- "Yes" --> RECORD["Record issue, both sides evidence, agreed action, and what remains unverified"]
+  end
+
+  subgraph GATES["Stage 5: Mandatory acceptance gates 1-8"]
+    G1["Gate 1 State and ownership: git status --short; list every modified and untracked file"]
+    OPEN --> G1
+    RECORD --> G1
+    G1 --> G2["Gate 2 Full diff review: git diff; read every changed source, script, and config file"]
+    G2 --> G3["Gate 3 Independent build, test, lint: rerun documented project test command and record warnings"]
+    G3 --> G4["Gate 4 Evidence audit: recompute key metrics; verify artifact identity, sha256sum, timestamp, size"]
+    G4 --> G5["Gate 5 Functional and regression checks: new or contract-facing behavior plus previously working cases"]
+    G5 --> G6["Gate 6 Failure and rollback check: failure modes surface clearly; change reverts cleanly"]
+    G6 --> G7["Gate 7 Review consensus: every material point closed or explicitly OPEN or BLOCKED"]
+    G7 --> G8["Gate 8 Accept only if all gates pass; commit, push, or merge only if authorized or part of stated task"]
+    G8 --> ALLPASS{"Any gate failed?"}
+  end
+
+  FIXLOOP["Failed-fix and disagreement loop"]
+  ALLPASS -- "Yes: send exact failing evidence, file:line, command, expected result" --> FIXLOOP
+  FIXLOOP --> F1["Stop stacking speculative edits"]
+  F1 --> F2["Return raw before and after evidence plus exact test conditions to author"]
+  F2 --> F3["Author diagnoses with evidence and proposes: keep, refine, revert, or one decisive check"]
+  F3 --> F4{"Both sides agree before editing again?"}
+  F4 -- "No" --> F5["Run smallest decisive check"] --> F4
+  F4 -- "Yes" --> F6["Apply keep, refine, or clean revert"]
+  F6 --> ROUNDS{"Two failed rounds in the same direction?"}
+  ROUNDS -- "Yes" --> F7["Change hypothesis or measurement; do not iterate blindly in code"]
+  ROUNDS -- "No" --> F8["Clean revert or mark experimental"]
+  F7 --> F9["Record what was tried, measured result, and why rejected"]
+  F8 --> F9
+  F9 --> F10["Reopen closed items when new data contradicts a previous conclusion"]
+  F10 --> G1
+
+  ALLPASS -- "No" --> SIDE{"External side effect on account, device, or remote service?"}
+  SIDE -- "Yes" --> APPR{"Explicit user approval for exact action?"}
+  APPR -- "No" --> BLOCK["Stop and ask; do not act"] --> REPORT
+  APPR -- "Yes" --> TARGET["Identify exact target and current state; verify state after acting"]
+  TARGET --> ONEACT["Act on one authorized target at a time; no bulk calls, no guessing"]
+  ONEACT --> AMBIG{"Ambiguity or unexpected state?"}
+  AMBIG -- "Yes" --> STOPAMB["Stop and report; do not retry blindly"] --> REPORT
+  AMBIG -- "No" --> CREDS["Credentials only via environment or external secret store; no secrets in logs or reports"]
+  CREDS --> REPORT
+  SIDE -- "No" --> REPORT["Final report and handoff template"]
+  REPORT --> STATES["Separate verified, tested with caveat, and unverified; state residual risks and limits"]
+  STATES --> DONE
+```
+
+### Swarm topology
+
+```mermaid
+flowchart TD
+  subgraph TEAM["Swarm team and isolation"]
+    LEAD["Lead<br/>Contract, diff review, acceptance gates, final report<br/>Tier: strongest reasoning for plan and high-risk acceptance"]
+    WA["Worker A<br/>Owns unit A files only<br/>Tier: mid or low by task class"]
+    WB["Worker B<br/>Owns unit B files only<br/>Tier: mid or low by task class"]
+    WC["Worker C<br/>Owns unit C files only<br/>Tier: mid or low by task class"]
+    ANALYST["Read-only analyst<br/>Raw recon or log extraction, no writes<br/>Tier: low-cost fast"]
+    REVIEWER["Independent reviewer or verifier<br/>Fresh context; different model family when feasible<br/>Tier: at least risk level; strongest for high-risk"]
+    SHARED[("Shared resource single-writer lock<br/>Device, rig, cache, or dataset<br/>Exactly one owner at a time")]
+  end
+  LEAD -->|"writes contract and assigns disjoint units"| WA
+  LEAD --> WB
+  LEAD --> WC
+  LEAD --> ANALYST
+  LEAD -->|"requests independent review"| REVIEWER
+  WA ---|"disjoint files, no overlapping writes"| WB
+  WB ---|"disjoint files, no overlapping writes"| WC
+  WA -->|"raw diff and evidence"| REVIEWER
+  WB --> REVIEWER
+  WC --> REVIEWER
+  ANALYST -->|"raw evidence only"| LEAD
+  REVIEWER -->|"consensus record and verdict"| LEAD
+  LEAD -->|"grants lock"| SHARED
+  SHARED ---|"one owner at a time"| WA
+  ANALYST -.->|"read-only, no access"| SHARED
+```
+
+### Acceptance gate flow
+
+```mermaid
+flowchart TD
+  CAND["Candidate change after worker execution and independent review"] --> G1["Gate 1: State and ownership check<br/>git status --short; disjoint ownership, no unintended edits"]
+  G1 --> G2["Gate 2: Full diff review<br/>git diff; read every changed file line by line"]
+  G2 --> G3["Gate 3: Independent build, test, lint<br/>rerun documented project test command; record warnings"]
+  G3 --> G4["Gate 4: Evidence audit<br/>recompute metrics; sha256sum artifact identity"]
+  G4 --> G5["Gate 5: Functional and regression checks<br/>new behavior plus previously working cases"]
+  G5 --> G6["Gate 6: Failure and rollback check<br/>clear failure modes and clean revert"]
+  G6 --> G7["Gate 7: Review consensus<br/>every material point closed or OPEN or BLOCKED"]
+  G7 --> G8{"Gate 8: All gates pass?"}
+  G8 -- "No" --> FAIL["Send exact failing evidence: file:line, command, expected result"]
+  FAIL --> REWORK["Owner reworks within ownership; apply failed-fix loop if needed"]
+  REWORK --> RERUN["Rerun gates 1-8 from gate 1"]
+  RERUN --> G1
+  G8 -- "Yes" --> ACCEPT["Accept; commit, push, or merge only if user authorized or part of stated task"]
+  ACCEPT --> REPORT["Final report with verified, tested with caveat, unverified, residual risks, and models used"]
+```
+
+### Review consensus and failed-fix sequence
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant L as Lead
+  participant R as Independent Reviewer
+  participant A as Author Worker
+  participant T as Test Rig or Repo
+
+  L->>R: Assign review with raw diff, source, evidence paths, contract, acceptance commands
+  R->>A: Concrete claims: file:line, observed behavior, log excerpt, hypothesis
+  A->>R: Independent response first: agree or refute each point with evidence and uncertainty
+  alt Disagreement remains
+    R->>T: Request smallest decisive check
+    A->>T: Confirm identical conditions and baseline
+    T-->>L: Raw result and artifacts
+  else Agreement
+    A->>R: Confirm agreed action and what remains unverified
+  end
+  alt Consensus reached
+    L->>L: Record issue, both sides evidence, agreed action, unverified items
+    L->>T: Rerun acceptance gates 1-8 from documented commands
+  else Unresolved
+    L->>L: Mark OPEN or BLOCKED, never PASS or fixed
+  end
+  opt Failed-fix loop triggered
+    L->>A: Stop stacking edits; send raw before and after evidence plus exact test conditions
+    A->>R: Diagnosis with evidence and proposal: keep, refine, revert, or one decisive check
+    R->>A: Agree on proposal before any further edit
+    A->>T: Apply keep, refine, or clean revert
+    T-->>L: Raw measured result
+    alt Two failed rounds in the same direction
+      L->>L: Change hypothesis or measurement instead of iterating code
+    end
+    L->>L: Record what was tried, measured result, why rejected; reopen contradicted items
+    L->>T: Rerun acceptance gates 1-8
+  end
+  L->>L: Final report: verified, tested with caveat, unverified, residual risks, models used
+```
+
+### Model and cost routing decision tree
+
+```mermaid
+flowchart TD
+  Q["Classify task: risk x uncertainty x blast radius vs cost"] --> T1{"Task class?"}
+  T1 -- "Trivial docs, single line, mechanical bounded edits or tests" --> L1["Low-cost fast worker"]
+  T1 -- "Bounded implementation, refactor, tests, focused investigation" --> M1["Mid-tier worker"]
+  T1 -- "Bulk read-only recon, log extraction, summarization" --> L2["Low-cost fast worker as read-only analyst"]
+  T1 -- "Contract or architecture design, ambiguous root cause, security or concurrency, failed-fix diagnosis, conflict adjudication, high-risk acceptance" --> H1["Strongest reasoning model as lead, reviewer, or verifier"]
+  L1 --> V1["Verification: deterministic checks or lead spot check"]
+  M1 --> V2["Verification: targeted tests plus independent review"]
+  L2 --> V3["Verification: lead or verifier checks raw evidence"]
+  H1 --> V4["Verification: fresh-context independent review plus reproducible checks"]
+  V1 --> E{"Escalation trigger?"}
+  V2 --> E
+  V3 --> E
+  V4 --> E
+  E -- "Two failed rounds, stall, budget hit, ownership boundary violation, reported uncertainty, security or broad blast radius, reviewer disagreement" --> ESC["Escalate to stronger tier with fresh context; record reason"] --> Q
+  E -- "No" --> CHEAP{"Cheapest model proposed for final high-risk acceptance?"}
+  CHEAP -- "Yes" --> REJECT["Not allowed: acceptance owner capability at least risk level; strongest model or human for irreversible high-blast-radius decisions"] --> Q
+  CHEAP -- "No" --> SAME{"Reviewer same model as author?"}
+  SAME -- "Yes" --> SAME2{"Fresh context plus deterministic tests only?"}
+  SAME2 -- "No" --> FIXREV["Use fresh context and a different model family when feasible"] --> REC
+  SAME2 -- "Yes" --> LIMIT["Allowed only as non-sole gate; never sole gate for high-risk changes"] --> REC
+  SAME -- "No" --> REC["Record provider, model, version, and cost or budget per role"]
+  REC --> BUDGET["Enforce per-worker token, tool, or time cap; track budget hits; never trade acceptance or security for savings"]
+```
+
+### Stage-by-stage checklists and commands
+
+#### Stage 0: Triage and team shape
+
+| Check | Decision or action | Done when |
+|---|---|---|
+| Is the task trivial? | One-line answer, typo, single obvious fix: skip swarm, do minimal check or fix. Unsure: ask whether an independent reviewer would change the outcome. | Answer delivered with what was checked. |
+| Risk, uncertainty, blast radius vs cost | Estimate impact of a wrong change, ambiguity, and reversibility. Do not add swarm overhead to low-risk bounded work. | Team shape and model tiers are written down. |
+| Team shape | Small single file: 1 worker + 1 reviewer (lead may review). Multi-file: lead + 2-4 workers on disjoint units + reviewer. High-risk or shared target: lead + single owner per shared resource + independent verifier. | Shape matches risk and size. |
+| Model tier per role | Choose tiers from the routing tables below; use per-task model override or spawn option when available. | Every role has an assigned tier and reviewer is at least risk level. |
+
+#### Stage 1: Contract, split, and ownership
+
+| Area | Required detail | Check |
+|---|---|---|
+| Goal | One paragraph stating the outcome | Matches user request |
+| Non-goals | Explicit exclusions, e.g. read-only, no commit, no push, no other files | Prevents scope creep |
+| Interfaces | Shared names, formats, signatures, file locations | Frozen before parallel work if units depend on each other |
+| Ownership | Files and resources per worker; files and actions forbidden to each | Ownership is by file or resource, never by topic; no overlap |
+| Acceptance criteria | Exact commands, expected outputs, thresholds | Reviewer can rerun them independently |
+| Stop conditions and rollback | When to stop on failure; exact revert method | Reversible before edits begin |
+| Budget | Per-worker tool-call cap or time box | Cap is stated and tracked |
+| Report format | Required final message and verified/unverified split | Stated in the delegation packet |
+| Split units | Independently verifiable units with one-line deliverables and the check each must pass | Each unit can fail or pass separately |
+| Isolation mode | Worktree or branch, tree copy, or shared workspace with strict disjoint files | Mode stated per unit |
+| Read-only roles | Analysts told explicitly: read-only, do not modify any file | No write access expected |
+| Dependencies | Order units or freeze the interface both sides agree on | Dependent unit does not start on a moving interface |
+| Shared resources | Device, rig, control channel, build cache, dataset: exactly one owner at a time; others read-only, no access | Single-writer lock recorded |
+| Stale tasks | Close obsolete pending and in-progress tasks before a new round; confirm new task picked up, not older queued one; if in doubt, stop and respawn | Only current tasks remain active |
+
+#### Stage 2: Delegation packet and monitoring
+
+Every delegated task text contains these 8 fields in order:
+
+| # | Packet field | Detail to include |
+|---|---|---|
+| 1 | Goal and non-goals | One short paragraph; explicit exclusions and forbidden actions |
+| 2 | Owned files and forbidden files/actions | Exact file paths and resources; what must not be touched |
+| 3 | Read-first references | Exact files, logs, specifications, or commands so the worker does not rediscover context |
+| 4 | Environment, model, and tool assumptions | Runtime, versions, tool availability, assigned model or tier |
+| 5 | Deliverables | Exact file locations or artifacts expected |
+| 6 | Verification commands | Expected results, pass thresholds, and exact stop condition on failure |
+| 7 | Budget and stop rule | Max tool calls or time box; when reached, stop investigating and report what is known |
+| 8 | Final message limit | Short limit, e.g. under 200 words with file locations and verified/unverified split |
+
+Post-spawn checks and stall handling:
+
+| Step | Action | Evidence or rule |
+|---|---|---|
+| Activation | Confirm task is assigned and actually active | Task state and worker acknowledgement |
+| Progress | Watch ongoing progress, not just the initial acknowledgement | Recent activity or partial artifacts |
+| Stalled while waiting on a long command | Keep waiting | Command is still running |
+| No activity for several minutes | Nudge to report and finish | Message sent |
+| Still stuck | Stop and respawn with a tighter task; preserve partial artifacts as evidence | New task references preserved artifacts |
+| Delivery | Verify delivered files exist before trusting the text summary | Files exist and match claimed paths |
+
+#### Stage 3: Execution and reliability rules
+
+| Rule | What to do | Check or command |
+|---|---|---|
+| Investigate first | Read relevant source, logs, or docs before changing | Source or log references cited |
+| Reproduce baseline | Record current or failing behavior; freeze inputs, artifacts, versions | Baseline output saved with version or commit |
+| Evidence before claims | Only a command you or the reviewer can rerun counts as verified | Mark everything else unverified |
+| One variable at a time | Change a single factor, keep all else fixed | Control run or before/after comparison |
+| Small reversible steps | Prefer copy, git branch, stash, or patch; know the undo before acting | `git status --short`, `git diff` reviewed |
+| Surgical edits | Targeted edits with unique context; never bulk rewrite with scripts | Diff shows only intended changes |
+| Preserve existing behavior | Keep unrelated behavior, comments, and prior fixes intact | Read full `git diff`, not only added lines |
+| Stop on first new failure | Stop run or build on unexpected error or contamination; save evidence | Evidence files saved; failure reported |
+| No hiding failures | Never omit failed commands, warnings, or unrun steps; no broad output filters | Report lists every command and result |
+| Bounded reads | Inspect large logs in chunks; cap loops and allocations | Chunked reads or bounded output |
+| No secrets in output | Keep credentials, account identifiers, and private locations out of code, logs, reports | Grep output for secrets before reporting |
+| Language | Match user language; keep code, comments, and committed docs in repository language | Repository convention followed |
+
+#### Stage 4: Independent review and consensus
+
+| Step | Requirement | Fail condition |
+|---|---|---|
+| Raw material | Reviewer reads raw diff, source, and evidence, not only worker summary; if only summary exists, do not accept | Review based only on prose |
+| Concrete claims | Reviewer raises testable claims with file:line, observed behavior, log excerpt, and hypothesis | Vague opinion |
+| Author response | Author responds independently first: agree or refute each point with evidence; state uncertainty; may challenge reviewer | Author merely defers or agrees without evidence |
+| Smallest decisive check | If disagreement remains, run the smallest decisive check instead of settling by rank | Dispute settled by authority |
+| Consensus record | Record issue, both sides evidence, agreed action, what remains unverified | Item closed without record |
+| Unresolved items | Mark OPEN or BLOCKED, never PASS or fixed | Unresolved item marked pass |
+| Verifier independence | Independent verifier reruns tests from documented command and inspects artifacts: `sha256sum <artifact>`, mtime, size, content | Verifier trusts worker output |
+| Invalid review | Reject reviews that only say looks good, ignore the diff, accept an unrun test, or dismiss a claim without evidence; redo the review | Invalid review accepted |
+| Item states | Classify every item as verified, tested with a stated caveat, or unverified | Collapsing caveats into verified |
+
+#### Stage 5: Mandatory acceptance gates 1-8
+
+Run in order; never skip because a worker said passed. If any gate fails, send
+exact failing evidence (`file:line`, command, expected result) to the owner,
+rework, and rerun gates from gate 1.
+
+| Gate | Purpose | Commands or checks | Pass condition |
+|---|---|---|---|
+| 1 | State and ownership | `git status --short`; list every modified and untracked file | Only owned files changed; disjoint ownership; no unintended edits |
+| 2 | Full diff review | `git diff`; read every changed source, script, or config file | No regressions, leftover debug code, unverified assumptions; prior fixes preserved |
+| 3 | Independent build, test, lint | Project documented test/build/lint command, e.g. `<project test command>`; syntax checks for scripts/configs | 0 errors; warnings within project policy; error policy respected |
+| 4 | Evidence audit | Recompute key metrics; `sha256sum <artifact>`; inspect mtime and size | Artifact identity matches raw data, not worker prose |
+| 5 | Functional and regression | Exercise user-visible or contract-facing behavior plus previously working cases | New behavior passes and old cases still pass |
+| 6 | Failure and rollback | Trigger or inspect failure modes; confirm clean revert | Failures surface clearly; change can be reverted cleanly |
+| 7 | Review consensus | Check every material review point | Every point closed or explicitly OPEN or BLOCKED |
+| 8 | Acceptance | Verify gates 1-7 passed; commit, push, or merge only if authorized or part of stated task | Accepted with authorization respected |
+
+#### Stage 6: Failed-fix and disagreement loop
+
+| Step | Action | Rule |
+|---|---|---|
+| 1 | Stop stacking edits | Do not add another speculative change on top of a failed change |
+| 2 | Return raw evidence | Send raw before/after evidence and exact test conditions to author | No paraphrased results |
+| 3 | Author diagnosis | Author diagnoses with evidence and proposes keep, refine, revert, or one decisive check | Both sides agree before editing again |
+| 4 | Apply agreed action | Keep, refine, or clean revert | No silent revert or patch-around by lead |
+| 5 | Two failed rounds in same direction | Change the hypothesis or the measurement; do not iterate blindly in code | Direction or metric changes |
+| 6 | Revert or mark experimental | Record what was tried, measured result, and why rejected | Failed attempt retained in log or report |
+| 7 | Reopen closed items | Reopen whenever new data contradicts a previous conclusion | Previous conclusion withdrawn explicitly |
+
+#### Stage 7: Model and cost routing
+
+| Task class | Tier | Typical role | Verification requirement |
+|---|---|---|---|
+| Trivial docs, single-line, mechanical bounded edits or tests | Low-cost fast worker | Bulk execution | Deterministic checks or lead spot check |
+| Bounded implementation, refactor, tests, focused investigation | Mid-tier worker | Implementation worker | Targeted tests plus independent review |
+| Contract or architecture design, ambiguous root cause, security or concurrency, failed-fix diagnosis, conflict adjudication, high-risk acceptance | Strongest reasoning model | Lead, reviewer, or verifier | Fresh-context independent review plus reproducible checks |
+| Bulk read-only recon, log extraction, summarization | Low-cost fast worker | Analyst, read-only | Raw evidence verified by lead or verifier |
+
+| Principle | Required behavior |
+|---|---|
+| Strong design, cheaper execution | A strong design may be executed by cheaper workers once subtasks are well-specified and independently checked. |
+| Final acceptance | Cheapest model never owns final acceptance for high-risk work; acceptance owner capability is at least the risk level; irreversible or high-blast-radius decisions need the strongest model or a human. |
+| Reviewer independence | Fresh context; different model or family from the worker when feasible; same-model review only with fresh context plus deterministic tests, never as sole gate for high-risk changes. |
+| Match model to task | Verify the chosen model supports required tool use, context size, and code reasoning before delegating. |
+| Per-task selection | Use per-task model override or spawn model option when supported; otherwise select per session/role and state which model each worker and reviewer ran on. |
+| Record routing | State provider, model, and version (plus cost or budget when known) for each role in the report and in any AI report relying on the output. |
+| Escalation triggers | Two failed rounds, stall, budget hit, ownership-boundary violation, reported uncertainty, security or broad blast radius, or reviewer disagreement: escalate to a stronger tier with fresh context rather than retrying the same cheap model. |
+| Budget caps | Give each worker a token, tool, or time cap; track budget hits and stop at the cap; reserve strong models for contracts, high-risk review, hard failures, and decisive A/B checks; delegate bulk work to cheaper models. |
+| No unsafe savings | Never trade correctness in acceptance or security gates for cost savings. |
+
+#### Stage 8: Optional external side effects
+
+| Safeguard | Required action | Stop condition |
+|---|---|---|
+| Explicit approval | Obtain user approval for the exact external action before acting | No approval: stop and ask |
+| Target and state | Identify exact target and current state before acting; verify state after acting | Ambiguity or unexpected state: stop and report, do not retry blindly |
+| Single authorized target | Act on one authorized target at a time; no bulk calls; no guessing | Multiple targets or guesswork: do not proceed |
+| Credentials | Keep credentials and account configuration outside repository, logs, and skills; reference only through environment variables or external secret store | Secret would enter output: redact and stop |
+
+#### Stage 9: Diagnostics and evidence commands
+
+Generic commands to adapt to the project (placeholders use angle brackets and
+contain no project-specific or personal paths):
+
+| Need | Generic command | Expected evidence |
+|---|---|---|
+| Working tree state | `git status --short` | Only owned files modified or untracked |
+| Full change review | `git diff`; `git diff --stat` for overview | Reviewed line by line |
+| Baseline and versions | Record commit, version, and input/output identity before changes | Frozen comparison baseline |
+| Artifact identity | `sha256sum <artifact>` | Matches recorded checksum from raw data |
+| Project verification | `<project test command>` (documented build, test, lint, or syntax check) | 0 errors; warnings within policy |
+| Log inspection | Read large logs in chunks with line ranges or bounded page sizes | Raw excerpt with location, no whole-log loops |
+| Diff hygiene | `git diff --check` for whitespace errors before commit | Clean exit, no whitespace issues |
+
+### Final report and handoff template
+
+Every accepted task closes with a short report separating what was proven from
+what was not. Use this template:
+
+```text
+Scope: <goal and boundaries>
+Changed or created files: <exact locations>
+Checks rerun: <command -> result, and who ran each>
+Evidence locations: <raw logs, artifacts, measured values>
+Verified: <items with reproducible proof>
+Tested with caveat: <items run with stated limits or conditions>
+Unverified: <items not run, assumptions, limits>
+Residual risks: <known risks and rollback method>
+Review: <issue -> lead evidence -> author response -> verdict>
+Models used: <role -> provider/model/version, cost or budget when known>
+External actions: <approved target, before/after state, or not applicable>
+```
+
+| Report state | Meaning | Required wording |
+|---|---|---|
+| Verified | A rerunnable command or inspected artifact proves the item | Command, result, and evidence location included |
+| Tested with caveat | Run under stated conditions with limits | Explicit caveat and affected scope stated |
+| Unverified | Not run, assumed, or blocked | Listed under unverified with reason |
+
+What the workflow does not guarantee:
+
+- Passing review and tests cannot prove absence of all defects; they reduce risk
+  in proportion to coverage.
+- Any check not explicitly run is unverified; do not infer it from a worker
+  summary or a related test.
+- Assumptions about environment, versions, or tooling must be stated, not
+  assumed silently.
+- The workflow is optional; if a companion swarm plugin is unavailable, run the
+  same stages with a single agent plus an independent reviewer/verifier and
+  state that limitation in the report.
+
 ## Repository structure
 
 ```text
