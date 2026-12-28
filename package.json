@@ -1,0 +1,27 @@
+{
+  "name": "pi-develop-skill",
+  "version": "0.1.0",
+  "description": "Pi skill package for reliable multi-agent (swarm) workflows and acceptance verification.",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "skill",
+    "swarm",
+    "multi-agent",
+    "workflow"
+  ],
+  "license": "MIT",
+  "author": "super617",
+  "files": [
+    "skills",
+    "docs",
+    "README.md",
+    "LICENSE",
+    "install.sh"
+  ],
+  "pi": {
+    "skills": [
+      "./skills"
+    ]
+  }
+}
