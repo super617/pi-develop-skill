@@ -17,9 +17,10 @@ device, account, or external service.
 - Contracts, delegation packets, and lead responsibilities.
 - Independent review, evidence exchange, and consensus.
 - Mandatory acceptance gates, rework loops, and stale-task handling.
-- Provider-agnostic model capability/cost routing: cost-tier assignment per role,
-  cheap-worker vs strong-reviewer tradeoffs, escalation triggers, and budget
-  caps.
+- Provider-agnostic model capability/cost routing: **hard rule to ask the user
+  which model to use before assigning any task/worker**, cost-tier assignment
+  per role, cheap-worker vs strong-reviewer tradeoffs, escalation triggers, and
+  budget caps.
 - Generic safety rules for optional external side effects.
 - Compact examples and a final report template.
 
@@ -258,7 +259,8 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-  Q["Classify task: risk x uncertainty x blast radius vs cost"] --> T1{"Task class?"}
+  Q["Classify task: risk x uncertainty x blast radius vs cost"] --> ASK["HARD RULE: ask user which model or capability/cost tier to use before assigning any task; wait for explicit answer"]
+  ASK --> T1{"Task class?"}
   T1 -- "Trivial docs, single line, mechanical bounded edits or tests" --> L1["Low-cost fast worker"]
   T1 -- "Bounded implementation, refactor, tests, focused investigation" --> M1["Mid-tier worker"]
   T1 -- "Bulk read-only recon, log extraction, summarization" --> L2["Low-cost fast worker as read-only analyst"]
@@ -271,14 +273,14 @@ flowchart TD
   V2 --> E
   V3 --> E
   V4 --> E
-  E -- "Two failed rounds, stall, budget hit, ownership boundary violation, reported uncertainty, security or broad blast radius, reviewer disagreement" --> ESC["Escalate to stronger tier with fresh context; record reason"] --> Q
+  E -- "Two failed rounds, stall, budget hit, ownership boundary violation, reported uncertainty, security or broad blast radius, reviewer disagreement" --> ESC["Ask user to confirm stronger model/tier unless pre-authorized; escalate with fresh context; record reason"] --> ASK
   E -- "No" --> CHEAP{"Cheapest model proposed for final high-risk acceptance?"}
-  CHEAP -- "Yes" --> REJECT["Not allowed: acceptance owner capability at least risk level; strongest model or human for irreversible high-blast-radius decisions"] --> Q
+  CHEAP -- "Yes" --> REJECT["Not allowed: acceptance owner capability at least risk level; strongest model or human for irreversible high-blast-radius decisions"] --> ASK
   CHEAP -- "No" --> SAME{"Reviewer same model as author?"}
   SAME -- "Yes" --> SAME2{"Fresh context plus deterministic tests only?"}
   SAME2 -- "No" --> FIXREV["Use fresh context and a different model family when feasible"] --> REC
   SAME2 -- "Yes" --> LIMIT["Allowed only as non-sole gate; never sole gate for high-risk changes"] --> REC
-  SAME -- "No" --> REC["Record provider, model, version, and cost or budget per role"]
+  SAME -- "No" --> REC["Record user-confirmed model, provider, version, and cost or budget per role"]
   REC --> BUDGET["Enforce per-worker token, tool, or time cap; track budget hits; never trade acceptance or security for savings"]
 ```
 
@@ -413,9 +415,10 @@ rework, and rerun gates from gate 1.
 | Final acceptance | Cheapest model never owns final acceptance for high-risk work; acceptance owner capability is at least the risk level; irreversible or high-blast-radius decisions need the strongest model or a human. |
 | Reviewer independence | Fresh context; different model or family from the worker when feasible; same-model review only with fresh context plus deterministic tests, never as sole gate for high-risk changes. |
 | Match model to task | Verify the chosen model supports required tool use, context size, and code reasoning before delegating. |
-| Per-task selection | Use per-task model override or spawn model option when supported; otherwise select per session/role and state which model each worker and reviewer ran on. |
+| Ask user first (hard rule) | Before spawning or assigning any worker (including reviewers, respawns, and escalations), ask the user which model or capability/cost tier to use and wait for an explicit answer; never silently choose/override. If the user pre-authorized a model/policy for this session/task, follow it and record the choice; ask again before changing it unless the authorization covers the change. |
+| Per-task selection | After user confirmation, use the per-task model override or spawn model option when supported; otherwise select per session/role as approved and state which model each worker and reviewer ran on. |
 | Record routing | State provider, model, and version (plus cost or budget when known) for each role in the report and in any AI report relying on the output. |
-| Escalation triggers | Two failed rounds, stall, budget hit, ownership-boundary violation, reported uncertainty, security or broad blast radius, or reviewer disagreement: escalate to a stronger tier with fresh context rather than retrying the same cheap model. |
+| Escalation triggers | Two failed rounds, stall, budget hit, ownership-boundary violation, reported uncertainty, security or broad blast radius, or reviewer disagreement: ask the user to confirm the stronger model/tier, then escalate with fresh context rather than retrying the same cheap model (unless a model-change policy was pre-authorized). |
 | Budget caps | Give each worker a token, tool, or time cap; track budget hits and stop at the cap; reserve strong models for contracts, high-risk review, hard failures, and decisive A/B checks; delegate bulk work to cheaper models. |
 | No unsafe savings | Never trade correctness in acceptance or security gates for cost savings. |
 

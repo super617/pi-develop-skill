@@ -131,7 +131,8 @@ Every delegated task text contains, in order:
 2. **Owned files** and **forbidden files/actions**.
 3. **Read-first references**: exact files, logs, specifications or commands to
    read so the worker does not rediscover context.
-4. **Environment / model / tool** assumptions if relevant.
+4. **Environment / model / tool** assumptions if relevant; include the
+   user-confirmed model/tier (or record the explicit user pre-authorization).
 5. **Deliverables**: exact file locations or artifacts.
 6. **Verification commands** with expected results and pass thresholds, and the
    exact stop condition if a check fails.
@@ -262,6 +263,15 @@ re-run.
 
 Provider- and vendor-agnostic. Substitute concrete models, prices and budgets
 from your orchestration environment; do not hardcode vendor names or prices.
+
+**Hard rule: ask the user which model to use before assigning any task.**
+Before spawning or assigning any worker (including reviewers, parallel
+workers, respawns, or escalations), ask the user which model or capability/
+cost tier to use and wait for an explicit answer. Never silently choose or
+override a model. If the user already pre-authorized a model or policy for
+this session/task, follow it and record the confirmed choice in the delegation
+packet and report; ask again before respawning, escalating, or changing the
+reviewer model unless that authorization explicitly covers the change.
 
 Pick a tier from task risk x uncertainty x blast radius weighed against cost.
 Match model strength to the job, not to habit.
