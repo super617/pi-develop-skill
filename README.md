@@ -17,13 +17,17 @@ device, account, or external service.
 - Contracts, delegation packets, and lead responsibilities.
 - Independent review, evidence exchange, and consensus.
 - Mandatory acceptance gates, rework loops, and stale-task handling.
+- Provider-agnostic model capability/cost routing: cost-tier assignment per role,
+  cheap-worker vs strong-reviewer tradeoffs, escalation triggers, and budget
+  caps.
 - Generic safety rules for optional external side effects.
 - Compact examples and a final report template.
 
 Routing: the skill is triggered when a task spans multiple files or modules,
 needs parallel agents or delegation, requires review/acceptance before being
-called done, investigates a regression or failed fix, or needs a verified
-handoff report. Trivial one-line fixes should skip the full workflow.
+called done, investigates a regression or failed fix, needs model/cost
+assignment or a choice between a cheap worker and a strong reviewer, or needs a
+verified handoff report. Trivial one-line fixes should skip the full workflow.
 
 ## Repository structure
 

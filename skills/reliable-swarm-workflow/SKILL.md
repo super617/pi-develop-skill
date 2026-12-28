@@ -4,12 +4,14 @@ description: >-
   Domain-agnostic workflow for reliable multi-agent (swarm) collaboration and
   acceptance verification: splitting multi-step work, writing contracts,
   delegating with disjoint ownership, independent review and consensus,
-  mandatory acceptance gates, failed-fix rework loops, and handling stalled or
-  stale tasks. Use when a task spans multiple files or modules, needs parallel
-  agents or delegation, requires review/acceptance before claiming success,
-  investigates a regression or failed fix, or needs a verified handoff report.
-  Not for trivial one-line answers or a single obvious typo fix where swarm
-  overhead buys nothing.
+  mandatory acceptance gates, failed-fix rework loops, model/cost assignment
+  across roles, and handling stalled or stale tasks. Use when a task spans
+  multiple files or modules, needs parallel agents or delegation, requires
+  review/acceptance before claiming success, investigates a regression or failed
+  fix, asks which model or capability tier to use for implementation or review,
+  compares a cheap worker with a strong reviewer, or needs a verified handoff
+  report. Not for trivial one-line answers or a single obvious typo fix where
+  swarm overhead buys nothing.
 ---
 
 # reliable-swarm-workflow
@@ -256,6 +258,55 @@ re-run.
 - Match language to the user, but keep code, comments and committed documents
   in the repository's required language (here: English).
 
+## Model capability/cost routing
+
+Provider- and vendor-agnostic. Substitute concrete models, prices and budgets
+from your orchestration environment; do not hardcode vendor names or prices.
+
+Pick a tier from task risk x uncertainty x blast radius weighed against cost.
+Match model strength to the job, not to habit.
+
+| Task class | Tier | Typical role | Verification requirement |
+|---|---|---|---|
+| Trivial docs, single-line, mechanical bounded edits/tests | Low-cost fast worker | Bulk execution | Deterministic checks or lead spot check |
+| Bounded implementation, refactor, tests, focused investigation | Mid-tier worker | Implementation worker | Targeted tests + independent review |
+| Contract/architecture design, ambiguous root-cause, security/concurrency, failed-fix diagnosis, conflict adjudication, high-risk acceptance | Strongest reasoning model | Lead / reviewer / verifier | Fresh-context independent review + reproducible checks |
+| Bulk read-only recon, log extraction, summarization | Low-cost fast worker | Analyst (read-only) | Raw evidence verified by lead/verifier |
+
+A strong design may be executed by cheaper workers once subtasks are
+well-specified and independently checked.
+
+Principles:
+
+- **Cheapest never owns final acceptance for high-risk work.** Acceptance
+  gates stay with a reviewer whose capability is at least the risk level; a
+  cheap model cannot waive them. Irreversible or high-blast-radius decisions
+  need the strongest model or a human.
+- **Authorship separation and reviewer independence.** The reviewer uses a
+  fresh context and, when feasible, a different model/family from the worker
+  to reduce shared blind spots. Same-model review is acceptable only with a
+  fresh context plus deterministic tests, never as the sole gate for high-risk
+  changes.
+- **Match model to task.** Strongest reasoning for planning, architecture,
+  hard diagnosis and acceptance; balanced coding model for bounded
+  implementation; fast low-cost for mechanical and recon work. Verify the
+  chosen model supports required tool use, context size and code reasoning
+  before delegating.
+- **Record routing in reports.** State provider, model and version (plus cost
+  or budget when known) for each role, and state model/version in any AI
+  report that relies on the output.
+- **Use per-task selection when available.** Use the orchestration tool's
+  per-task model override or spawn model option when supported; otherwise pick
+  per session/role and state which model each worker and reviewer ran on.
+- **Escalate on triggers rather than retrying the same cheap model:** two
+  failed rounds, stall, budget hit, ownership-boundary violation, reported
+  uncertainty, security or broad blast radius, or reviewer disagreement.
+- **Bound cost explicitly.** Give each worker a token/tool/time cap, track
+  budget hits and stop at the cap. Reserve strong models for contracts,
+  high-risk review, hard failures and decisive A/B checks; delegate bulk work
+  to cheaper models. Never trade correctness in acceptance or security gates
+  for savings.
+
 ## Optional external side effects (generic safety)
 
 When a task may perform an external action on an account, device or remote
@@ -323,6 +374,7 @@ Verified: <items with reproducible proof>
 Unverified / caveats: <items not run, assumptions, limits>
 Residual risks: <known risks and rollback method>
 Review: <issue -> lead evidence -> author response -> verdict>
+Models used: <role -> provider/model/version, cost/budget when known>
 ```
 
 ## What this skill does not guarantee
