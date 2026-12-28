@@ -17,10 +17,10 @@ device, account, or external service.
 - Contracts, delegation packets, and lead responsibilities.
 - Independent review, evidence exchange, and consensus.
 - Mandatory acceptance gates, rework loops, and stale-task handling.
-- Provider-agnostic model capability/cost routing: **hard rule to ask the user
-  which model to use before assigning any task/worker**, cost-tier assignment
-  per role, cheap-worker vs strong-reviewer tradeoffs, escalation triggers, and
-  budget caps.
+- Provider-agnostic model capability/cost routing: **ask for a standing default
+  model once, record it, and reuse it without re-asking every task**,
+  cost-tier assignment per role, cheap-worker vs strong-reviewer tradeoffs,
+  escalation triggers, and budget caps.
 - Generic safety rules for optional external side effects.
 - Compact examples and a final report template.
 
@@ -259,7 +259,7 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-  Q["Classify task: risk x uncertainty x blast radius vs cost"] --> ASK["HARD RULE: ask user which model or capability/cost tier to use before assigning any task; wait for explicit answer"]
+  Q["Classify task: risk x uncertainty x blast radius vs cost"] --> ASK["Recorded standing default model (this env: local/deepseek-v4.1-flash-1214); ask once only if no default yet or user overrides"]
   ASK --> T1{"Task class?"}
   T1 -- "Trivial docs, single line, mechanical bounded edits or tests" --> L1["Low-cost fast worker"]
   T1 -- "Bounded implementation, refactor, tests, focused investigation" --> M1["Mid-tier worker"]
@@ -415,7 +415,7 @@ rework, and rerun gates from gate 1.
 | Final acceptance | Cheapest model never owns final acceptance for high-risk work; acceptance owner capability is at least the risk level; irreversible or high-blast-radius decisions need the strongest model or a human. |
 | Reviewer independence | Fresh context; different model or family from the worker when feasible; same-model review only with fresh context plus deterministic tests, never as sole gate for high-risk changes. |
 | Match model to task | Verify the chosen model supports required tool use, context size, and code reasoning before delegating. |
-| Ask user first (hard rule) | Before spawning or assigning any worker (including reviewers, respawns, and escalations), ask the user which model or capability/cost tier to use and wait for an explicit answer; never silently choose/override. If the user pre-authorized a model/policy for this session/task, follow it and record the choice; ask again before changing it unless the authorization covers the change. |
+| Standing default model (ask once) | Record the user's standing default model once (in this environment `local/deepseek-v4.1-flash-1214`), then reuse it for workers/reviewers/respawns/escalations without re-asking every task. Ask only when no default is recorded yet, the user explicitly overrides it for a task, or the default is unavailable. Record the actual model in the delegation packet and report; never silently swap it. |
 | Per-task selection | After user confirmation, use the per-task model override or spawn model option when supported; otherwise select per session/role as approved and state which model each worker and reviewer ran on. |
 | Record routing | State provider, model, and version (plus cost or budget when known) for each role in the report and in any AI report relying on the output. |
 | Escalation triggers | Two failed rounds, stall, budget hit, ownership-boundary violation, reported uncertainty, security or broad blast radius, or reviewer disagreement: ask the user to confirm the stronger model/tier, then escalate with fresh context rather than retrying the same cheap model (unless a model-change policy was pre-authorized). |
