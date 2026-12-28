@@ -40,40 +40,61 @@ handoff report. Trivial one-line fixes should skip the full workflow.
 
 ## Install
 
-Requirements: a working [Pi](https://pi.dev) installation (`pi` in `PATH`).
+Requirements:
 
-### One-click (fresh Pi environment)
+- A working [Pi](https://pi.dev) installation.
+- `pi` must be runnable from your shell. Verify with `command -v pi` and
+  `pi --version`.
+
+If `pi` is not found, check common install locations such as
+`$HOME/.npm-global/bin/pi` and `$HOME/.local/bin/pi`, then add that directory to
+`PATH` (generic example using `$HOME`):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/super617/pi-develop-skill/main/install.sh | sh
+export PATH="$HOME/.npm-global/bin:$HOME/.local/bin:$PATH"
 ```
 
-The script installs the skill package and the companion swarm plugin, then
-prints `pi list`. It needs no `sudo`, prints no credentials, and is safe to
-re-run. For testing, override the sources with environment variables:
+On macOS with Homebrew, `/opt/homebrew/bin` and `/usr/local/bin` are also common
+locations. After updating `PATH`, re-check `command -v pi` and `pi --version`.
+
+### Recommended: one-command install (network-robust)
+
+This is the primary install path: it uses git and npm directly and does not
+require fetching a script from `raw.githubusercontent.com`.
+
+```sh
+pi install git:github.com/super617/pi-develop-skill && pi install npm:@tmustier/pi-agent-teams && pi list
+```
+
+Both packages should appear in the `pi list` output. `pi install` writes package
+declarations to `~/.pi/agent/settings.json`; use `pi install --local <source>`
+for a project scope if you prefer.
+
+### Convenience: install script
+
+[`install.sh`](install.sh) runs the same two installs and prints `pi list`. It
+needs no `sudo`, prints no credentials, and is safe to re-run. Some networks
+block `raw.githubusercontent.com` (for example, via a DNS sinkhole), and a
+`curl ... | sh` pipeline can hide fetch failures behind a zero shell exit code.
+Download the script first, then run it:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/super617/pi-develop-skill/main/install.sh -o /tmp/pi-develop-skill-install.sh && sh /tmp/pi-develop-skill-install.sh
+```
+
+If the download fails or `raw.githubusercontent.com` is unreachable, use the
+recommended `pi install ... && pi install ...` command above instead.
+
+The script locates `pi` in `PATH` or common locations
+(`$HOME/.npm-global/bin/pi`, `$HOME/.local/bin/pi`, `/opt/homebrew/bin/pi`,
+`/usr/local/bin/pi`). Set `PI_BIN=/path/to/pi` to override. For testing, override
+the package sources with environment variables:
 
 ```sh
 PI_DEVELOP_SKILL_SOURCE=/path/to/pi-develop-skill \
 PI_AGENT_TEAMS_SOURCE=/path/to/pi-agent-teams \
 sh install.sh
 ```
-
-### Manual equivalent
-
-```sh
-pi install git:github.com/super617/pi-develop-skill
-pi install npm:@tmustier/pi-agent-teams
-```
-
-Then verify:
-
-```sh
-pi list
-```
-
-Both packages should be listed. `pi install` writes package declarations to
-`~/.pi/agent/settings.json`; use `pi install --local <source>` for a project
-scope if you prefer.
 
 ## Companion swarm plugin
 
@@ -86,7 +107,8 @@ provides the runtime primitives used by the examples:
 - the `teams` tool and `/swarm` command for agent-driven delegation;
 - optional git worktrees and session branching for isolated teammates.
 
-Tested with `@tmustier/pi-agent-teams` version 0.5.5.
+Tested on Linux and macOS (macOS arm64 with Pi 0.73.1 and plugin 0.5.6 from
+npm; earlier documentation referenced plugin 0.5.5).
 
 Verify the plugin inside a Pi session:
 
@@ -115,23 +137,30 @@ one variable at a time, review independently, and report verified vs unverified.
 
 ## Agent instruction example
 
-Paste into a fresh Pi session (with the package installed, or ask the agent to
-install it first):
+Paste into a fresh Pi session (with `pi` runnable; if it is missing, check the
+PATH locations above first):
 
-> Install the Pi package at https://github.com/super617/pi-develop-skill
-> and its documented swarm plugin, then verify both.
+> Install the Pi package from https://github.com/super617/pi-develop-skill and
+> its documented swarm plugin, then verify both.
 
 An agent following this instruction should:
 
-1. Run `pi install git:github.com/super617/pi-develop-skill`.
-2. Run `pi install npm:@tmustier/pi-agent-teams`.
-3. Run `pi list` and confirm both packages appear.
-4. Confirm the skill file is installed under the Pi agent directory (or use
-   `pi list` to inspect the installed package entries).
-5. In a Pi session, verify the plugin responds to `/team id` (and that the
-   `teams` tool or `/swarm` is available).
-6. If the plugin cannot be installed, report the failure and use the
-   single-agent + independent reviewer fallback documented above.
+1. Run the one-command install:
+
+   ```sh
+   pi install git:github.com/super617/pi-develop-skill && pi install npm:@tmustier/pi-agent-teams && pi list
+   ```
+
+2. Confirm both packages appear in the `pi list` output and that the skill
+   file is installed under the Pi agent directory.
+3. In a Pi session, verify the plugin is loaded: `/team id` prints the current
+   team info, an agent can call the `teams` tool, and `/swarm` is available.
+4. If the plugin cannot be installed or is unavailable, state that limitation
+   and use the single-agent + independent reviewer fallback documented above.
+
+If `pi` is not on `PATH`, add the common location first (for example
+`export PATH="$HOME/.npm-global/bin:$HOME/.local/bin:$PATH"`) and verify with
+`command -v pi` and `pi --version`.
 
 ## Visual guide
 
