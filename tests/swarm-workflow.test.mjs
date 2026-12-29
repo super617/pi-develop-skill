@@ -99,10 +99,26 @@ test("(a) prompt section injected in strict and absent in off", async () => {
 	await strict.emit("before_agent_start", eventStrict, createCtx());
 	const section = eventStrict.systemPromptOptions.sections.swarm_workflow;
 	assert.equal(typeof section, "string");
-	assert.match(section, /evaluate and split/i);
+	assert.match(section, /evaluate and decompose requirements/i);
+	assert.match(section, /plan\/contract/i);
 	assert.match(section, /teams/);
+	assert.match(section, /static analysis/i);
+	assert.match(section, /source\/diff\/type checks/i);
+	assert.match(section, /consensus before implementing changes/i);
+	assert.match(section, /OPEN or BLOCKED/);
+	assert.match(section, /SEPARATE sub-agent/i);
+	assert.match(section, /fresh context, not the implementer/i);
+	assert.match(section, /functional tests AND stress tests/i);
+	assert.match(section, /no code edits/i);
+	assert.match(section, /ONLY measured results\/evidence/i);
+	assert.match(section, /preserve existing functionality/i);
+	assert.match(section, /existing\/regression tests/i);
+	assert.match(section, /Any regression blocks acceptance/i);
+	assert.match(section, /revert cleanly on failure/i);
+	assert.match(section, /commit only after consensus and all gates pass/i);
+	assert.match(section, /models used/i);
 	assert.match(section, /member_status/);
-	assert.match(section, /verified vs what remains unverified/i);
+	assert.match(section, /verified vs unverified/i);
 	assert.ok(section.split("\n").length <= 25, "prompt section must stay compact");
 
 	const off = makeExtension({ env: { PI_SWARM_GATE_MODE: "off" } });

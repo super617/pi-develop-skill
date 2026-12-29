@@ -72,7 +72,8 @@ via `/swarm-gate <mode>`, environment (`PI_SWARM_GATE_MODE`,
 ## Workflow overview
 
 ```
-assess & split -> contract -> delegate -> execute -> independent verify/review
+assess & split -> contract -> static-analysis consensus -> delegate -> execute
+      -> separate functional + stress test -> independent review
       -> accept or rework -> report & handoff
                  ^                 |
                  +---- rework <----+  (failed fix loop)
@@ -82,12 +83,18 @@ Scale the team to risk:
 
 | Risk / size | Shape |
 |---|---|
-| small, single file | 1 worker + 1 reviewer (the lead may review) |
-| multi-file feature | lead + 2-4 workers on disjoint units + reviewer |
-| high-risk / shared target | lead + single owner per shared resource + independent verifier |
+| small, single file | 1 worker + 1 separate tester (the lead may review) |
+| multi-file feature | lead + 2-4 workers on disjoint units + separate tester + reviewer |
+| high-risk / shared target | lead + single owner per shared resource + separate tester + independent verifier |
 
 The lead owns the contract, reviews diffs, reruns key checks and reports. The
 lead does not silently implement worker-owned changes.
+
+Every round uses a **separate functional + stress tester** (fresh context, not
+the implementer) that edits no code and reports only measured results. Lead and
+implementer resolve disagreements via static analysis (source/diff/type checks,
+no speculation) to consensus; unresolved items stay OPEN/BLOCKED, regressions
+block acceptance, and failed changes revert cleanly.
 
 ## Task split and ownership
 
@@ -123,11 +130,19 @@ Before delegating, write a short plan capturing:
 - **Stop conditions** and risk/rollback plan.
 - **Budget** per worker (tool-call cap or time box).
 - **Final report format** expected from each worker.
+- **Consensus and verification plan**: static-analysis consensus before
+  changes; separate fresh-context functional/stress tester reporting only
+  measured results; and the regression baseline.
 
 The lead:
 
 - investigates enough to write a correct contract before splitting;
 - writes the contract itself so workers cannot diverge;
+- resolves disagreements with the implementing sub-agent via static analysis
+  until consensus before implementation, marking unresolved items OPEN/BLOCKED;
+- uses a separate fresh-context tester for functional and stress tests, accepts
+  only measured results, protects existing behavior with regression tests, and
+  commits only after consensus and all gates pass (when authorized);
 - reviews every diff and reruns the key verification commands personally;
 - records any change to the plan when it happens, rather than quietly drifting;
 - never claims a result it did not observe or rerun.
@@ -196,9 +211,13 @@ Review is a two-way evidence exchange, not a rubber stamp.
   evidence, state uncertainty, and may challenge the reviewer.
 - Re-check and align. If both sides still disagree, run the smallest decisive
   check rather than settling by rank.
-- **Consensus before closing an item.** Record issue, both sides' evidence,
-  agreed action and what remains unverified. Unresolved items are marked
-  BLOCKED/OPEN, not PASS or "fixed".
+- **Static-analysis consensus before implementation.** Lead and implementer
+  resolve disagreements with source/diff/type checks (no speculation) before
+  code changes; unresolved items are OPEN/BLOCKED, not PASS or "fixed". Record
+  issue, both sides' evidence, agreed action and what remains unverified.
+- **Separate functional + stress tester.** A fresh-context sub-agent (not the
+  implementer) runs objective functional and stress tests, edits no code, and
+  reports only measured results/evidence (commands, raw outputs, pass/fail, limits).
 - An independent verifier reruns tests/checks from a documented command and
   inspects actual artifacts (e.g. checksums via `sha256sum`, mtimes, contents).
 - Distinguish three states for every item: **verified**, **tested with a stated
@@ -222,14 +241,17 @@ Run these in order; do not skip because a worker said "passed":
    warning/error policy. Run appropriate syntax checks for scripts/configs.
 4. **Evidence audit**: recompute key metrics and verify artifact identity
    (checksums, timestamps, sizes) against the raw data, not the worker's prose.
-5. **Functional and regression checks**: exercise the user-visible or
-   contract-facing behavior plus the previously working cases.
+5. **Functional, stress, and regression checks**: a separate fresh-context
+   tester runs objective functional and stress tests and reports measured
+   results/evidence; rerun existing/regression tests and previously working
+   cases; any regression blocks acceptance and reverts cleanly.
 6. **Failure / rollback check**: confirm failure modes surface clearly and the
    change can be reverted cleanly.
 7. **Review consensus**: every material review point closed or explicitly
    OPEN/BLOCKED.
-8. **Only then accept**, and only commit/push/merge if the user authorized it
-   or it was part of the stated task.
+8. **Only then accept**, after consensus and all gates pass; the lead commits
+   only if the user authorized it or it was part of the stated task, and
+   reports verified vs unverified plus models used.
 
 If any gate fails, send exact failing evidence (`file:line`, command, expected
 result) back to the owner and rerun the gates after the fix.
@@ -242,7 +264,8 @@ When a change has no expected effect, makes things worse, or fails acceptance:
 2. **Return raw before/after evidence** and the exact test conditions to the
    author.
 3. **Author diagnoses** with evidence and proposes: keep, refine, revert, or
-   run one decisive check. Both sides agree before editing again.
+   run one decisive check. Both sides resolve disagreements with static
+   analysis and agree before editing again; unresolved items stay OPEN/BLOCKED.
 4. **Two failed rounds in the same direction** means the hypothesis or the
    measurement is wrong: change the hypothesis or the measurement. Do not
    iterate blindly in code.
@@ -251,7 +274,8 @@ When a change has no expected effect, makes things worse, or fails acceptance:
 6. **Reopen closed items** whenever new data contradicts a previous conclusion.
 
 The lead does not silently revert, patch around, or declare "fixed" without a
-re-run.
+re-run. After any fix, the separate fresh-context tester re-runs functional and
+stress tests; regression failures block acceptance and revert cleanly.
 
 ## Swarm topology and communication
 

@@ -1,9 +1,8 @@
 #!/bin/sh
-# Install the reliable-swarm-workflow Pi skill package and its companion plugin.
+# Install the reliable-swarm-workflow Pi skill package (bundles its companion plugin).
 set -eu
 
 SKILL_SOURCE="${PI_DEVELOP_SKILL_SOURCE:-git:github.com/super617/pi-develop-skill}"
-TEAMS_SOURCE="${PI_AGENT_TEAMS_SOURCE:-npm:@tmustier/pi-agent-teams}"
 
 find_pi() {
   if [ -n "${PI_BIN:-}" ]; then
@@ -47,9 +46,6 @@ esac
 echo "Using pi: $PI"
 echo "Installing Pi skill package: $SKILL_SOURCE"
 "$PI" install "$SKILL_SOURCE"
-
-echo "Installing companion swarm plugin: $TEAMS_SOURCE"
-"$PI" install "$TEAMS_SOURCE"
 
 echo "Installed packages:"
 "$PI" list

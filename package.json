@@ -23,12 +23,17 @@
   "scripts": {
     "test": "node --test"
   },
+  "dependencies": {
+    "@tmustier/pi-agent-teams": "0.5.5"
+  },
   "pi": {
     "extensions": [
-      "./extensions/swarm-workflow.ts"
+      "./extensions/swarm-workflow.ts",
+      "./node_modules/@tmustier/pi-agent-teams/extensions"
     ],
     "skills": [
-      "./skills"
+      "./skills",
+      "./node_modules/@tmustier/pi-agent-teams/skills"
     ]
   }
 }

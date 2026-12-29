@@ -1,10 +1,15 @@
 # pi-develop-skill
 
+English | [简体中文](README.zh-CN.md)
+
 A standalone [Pi](https://pi.dev) package containing the generic
 `reliable-swarm-workflow` skill, its visual guide, and a one-command installer.
-It covers multi-agent (swarm) collaboration and verification: splitting work
-into disjoint units, writing contracts, delegating to workers, independent
-review, mandatory acceptance gates, failed-fix rework loops, and honest
+It covers multi-agent (swarm) collaboration and verification: decomposing
+requirements and writing plans/contracts, consensus through static analysis
+between lead and implementer before implementation, delegating implementation
+to sub-agents, independent functional and stress testing by a separate
+fresh-context sub-agent that reports only measured results, regression
+protection, mandatory acceptance gates, failed-fix rework loops, and honest
 verified/unverified handoff reports.
 
 The skill is domain-agnostic. It does not depend on any specific repository,
@@ -15,6 +20,12 @@ device, account, or external service.
 - When a swarm is worth the overhead and when to work alone.
 - Task splitting and disjoint file/resource ownership.
 - Contracts, delegation packets, and lead responsibilities.
+- Consensus-driven implementation: lead and implementing sub-agent resolve
+  disagreements through static analysis (source/diff/type checks, no
+  speculation) before code changes; unresolved items stay OPEN/BLOCKED.
+- Independent functional and stress testing by a separate fresh-context
+  sub-agent that reports only measured results/evidence, plus strict regression
+  protection and clean revert on failure.
 - Independent review, evidence exchange, and consensus.
 - Mandatory acceptance gates, rework loops, and stale-task handling.
 - Provider-agnostic model capability/cost routing: **ask for a standing default
@@ -292,7 +303,8 @@ flowchart TD
 |---|---|---|
 | Is the task trivial? | One-line answer, typo, single obvious fix: skip swarm, do minimal check or fix. Unsure: ask whether an independent reviewer would change the outcome. | Answer delivered with what was checked. |
 | Risk, uncertainty, blast radius vs cost | Estimate impact of a wrong change, ambiguity, and reversibility. Do not add swarm overhead to low-risk bounded work. | Team shape and model tiers are written down. |
-| Team shape | Small single file: 1 worker + 1 reviewer (lead may review). Multi-file: lead + 2-4 workers on disjoint units + reviewer. High-risk or shared target: lead + single owner per shared resource + independent verifier. | Shape matches risk and size. |
+| Team shape | Small single file: 1 worker + 1 separate functional/stress tester (lead may review). Multi-file: lead + 2-4 workers on disjoint units + separate functional/stress tester + reviewer. High-risk or shared target: lead + single owner per shared resource + separate functional/stress tester + independent verifier. | Shape matches risk and size; the tester is never the implementer. |
+| Implementation consensus | Lead and implementing sub-agent resolve disagreements with static analysis (source/diff/type checks, no speculation) and reach consensus before implementing changes; unresolved items stay OPEN/BLOCKED. | Consensus recorded before implementation. |
 | Model tier per role | Choose tiers from the routing tables below; use per-task model override or spawn option when available. | Every role has an assigned tier and reviewer is at least risk level. |
 
 #### Stage 1: Contract, split, and ownership
@@ -362,6 +374,9 @@ Post-spawn checks and stall handling:
 | Step | Requirement | Fail condition |
 |---|---|---|
 | Raw material | Reviewer reads raw diff, source, and evidence, not only worker summary; if only summary exists, do not accept | Review based only on prose |
+| Implementation consensus | Lead and implementing sub-agent discuss disagreements with static analysis (source/diff/type checks, no speculation) and reach consensus before implementing changes; unresolved items are marked OPEN/BLOCKED | Implementation starts with unresolved disagreement or speculation |
+| Separate functional + stress tester | Separate sub-agent (fresh context, not the implementer) runs objective functional and stress tests, makes no code edits, and reports only measured results/evidence (commands, raw outputs, pass/fail, limits) | Tester is the implementer or reports claims without raw measurements |
+| Regression protection | Run existing/regression tests and previously working cases; any regression blocks acceptance and requires clean revert | Regression ignored or accepted despite regression |
 | Concrete claims | Reviewer raises testable claims with file:line, observed behavior, log excerpt, and hypothesis | Vague opinion |
 | Author response | Author responds independently first: agree or refute each point with evidence; state uncertainty; may challenge reviewer | Author merely defers or agrees without evidence |
 | Smallest decisive check | If disagreement remains, run the smallest decisive check instead of settling by rank | Dispute settled by authority |
@@ -383,10 +398,10 @@ rework, and rerun gates from gate 1.
 | 2 | Full diff review | `git diff`; read every changed source, script, or config file | No regressions, leftover debug code, unverified assumptions; prior fixes preserved |
 | 3 | Independent build, test, lint | Project documented test/build/lint command, e.g. `<project test command>`; syntax checks for scripts/configs | 0 errors; warnings within project policy; error policy respected |
 | 4 | Evidence audit | Recompute key metrics; `sha256sum <artifact>`; inspect mtime and size | Artifact identity matches raw data, not worker prose |
-| 5 | Functional and regression | Exercise user-visible or contract-facing behavior plus previously working cases | New behavior passes and old cases still pass |
+| 5 | Functional, stress, and regression | Separate fresh-context tester runs functional and stress tests; rerun existing/regression tests and previously working cases | Functional and stress results measured and reported; new behavior passes and old cases still pass; any regression blocks acceptance |
 | 6 | Failure and rollback | Trigger or inspect failure modes; confirm clean revert | Failures surface clearly; change can be reverted cleanly |
 | 7 | Review consensus | Check every material review point | Every point closed or explicitly OPEN or BLOCKED |
-| 8 | Acceptance | Verify gates 1-7 passed; commit, push, or merge only if authorized or part of stated task | Accepted with authorization respected |
+| 8 | Acceptance | Verify consensus and gates 1-7 passed; lead commits, pushes, or merges only if authorized or part of stated task | Accepted with authorization respected; commit only after consensus and all gates pass |
 
 #### Stage 6: Failed-fix and disagreement loop
 
@@ -489,9 +504,12 @@ What the workflow does not guarantee:
 .
 ├── package.json                              # Pi package manifest
 ├── install.sh                                # one-click installer
+├── extensions/swarm-workflow.ts              # always-on swarm gate extension
+├── tests/swarm-workflow.test.mjs             # extension tests (node --test)
 ├── skills/reliable-swarm-workflow/SKILL.md   # the skill (English)
 ├── docs/workflow.html                        # standalone visual guide
 ├── README.md
+├── README.zh-CN.md
 ├── LICENSE
 └── .gitignore
 ```
@@ -518,20 +536,38 @@ locations. After updating `PATH`, re-check `command -v pi` and `pi --version`.
 ### Recommended: one-command install (network-robust)
 
 This is the primary install path: it uses git and npm directly and does not
-require fetching a script from `raw.githubusercontent.com`.
+require fetching a script from `raw.githubusercontent.com`. The companion
+plugin `@tmustier/pi-agent-teams` `0.5.5` is a package dependency, so it is
+installed and loaded automatically with this single command; no second
+`pi install` is needed.
 
 ```sh
-pi install git:github.com/super617/pi-develop-skill && pi install npm:@tmustier/pi-agent-teams && pi list
+pi install git:github.com/super617/pi-develop-skill && pi list
 ```
 
-Both packages should appear in the `pi list` output. `pi install` writes package
+The package should appear in the `pi list` output. `pi install` writes package
 declarations to `~/.pi/agent/settings.json`; use `pi install --local <source>`
 for a project scope if you prefer.
 
+### For AI agents (one-click)
+
+When a user provides the GitHub URL `https://github.com/super617/pi-develop-skill`
+and asks to install it:
+
+1. Run `pi install git:github.com/super617/pi-develop-skill`.
+2. If `pi` is missing, locate it in the common paths above or run `install.sh`
+   (safe to re-run, no `sudo` needed).
+3. Verify with `pi list` that the package is listed.
+4. Tell the user to open a new Pi session (or run `/reload`) and check
+   `/swarm-gate` status.
+
+Do not install `@tmustier/pi-agent-teams` separately; it is installed
+automatically as a package dependency.
+
 ### Convenience: install script
 
-[`install.sh`](install.sh) runs the same two installs and prints `pi list`. It
-needs no `sudo`, prints no credentials, and is safe to re-run. Some networks
+[`install.sh`](install.sh) runs the single package install and prints `pi list`.
+It needs no `sudo`, prints no credentials, and is safe to re-run. Some networks
 block `raw.githubusercontent.com` (for example, via a DNS sinkhole), and a
 `curl ... | sh` pipeline can hide fetch failures behind a zero shell exit code.
 Download the script first, then run it:
@@ -541,23 +577,24 @@ curl -fsSL https://raw.githubusercontent.com/super617/pi-develop-skill/main/inst
 ```
 
 If the download fails or `raw.githubusercontent.com` is unreachable, use the
-recommended `pi install ... && pi install ...` command above instead.
+recommended `pi install git:github.com/super617/pi-develop-skill && pi list`
+command above instead.
 
 The script locates `pi` in `PATH` or common locations
 (`$HOME/.npm-global/bin/pi`, `$HOME/.local/bin/pi`, `/opt/homebrew/bin/pi`,
-`/usr/local/bin/pi`). Set `PI_BIN=/path/to/pi` to override. For testing, override
-the package sources with environment variables:
+`/usr/local/bin/pi`). Set `PI_BIN=/path/to/pi` to override. To test against a
+local checkout, override the package source:
 
 ```sh
 PI_DEVELOP_SKILL_SOURCE=/path/to/pi-develop-skill \
-PI_AGENT_TEAMS_SOURCE=/path/to/pi-agent-teams \
 sh install.sh
 ```
 
 ## Companion swarm plugin
 
-The workflow works with any agent or multi-agent setup. For Pi, the optional
-companion plugin [`@tmustier/pi-agent-teams`](https://github.com/tmustier/pi-agent-teams)
+The workflow works with any agent or multi-agent setup. For Pi, the companion
+plugin [`@tmustier/pi-agent-teams`](https://github.com/tmustier/pi-agent-teams)
+is automatically installed as a package dependency (pinned to `0.5.5`) and
 provides the runtime primitives used by the examples:
 
 - shared task list with statuses and dependencies;
@@ -566,7 +603,7 @@ provides the runtime primitives used by the examples:
 - optional git worktrees and session branching for isolated teammates.
 
 Tested on Linux and macOS (macOS arm64 with Pi 0.73.1 and plugin 0.5.6 from
-npm; earlier documentation referenced plugin 0.5.5).
+npm; this package pins the dependency at 0.5.5).
 
 Verify the plugin inside a Pi session:
 
@@ -574,8 +611,8 @@ Verify the plugin inside a Pi session:
 - `/swarm` (optionally `/swarm <task>`) starts a coordinated team;
 - an agent can call the `teams` tool to delegate and manage tasks.
 
-The plugin is optional. If it is unavailable or cannot be installed, keep the
-skill and use a single agent plus an independent reviewer/verifier instead;
+If the package manager cannot fetch or load `@tmustier/pi-agent-teams`, keep
+the skill and use a single agent plus an independent reviewer/verifier instead;
 state that limitation in the handoff report.
 
 ## Always-on swarm gate extension
@@ -595,8 +632,9 @@ Change the session mode with `/swarm-gate` (status) or
 environment (`PI_SWARM_GATE_MODE`, `PI_SWARM_DEFAULT_MODEL`) > optional JSON
 file `<agentDir>/swarm-workflow.json` (`mode`, `defaultModel`) > default
 (`strict`, no default model). `<agentDir>` defaults to `~/.pi/agent` and honors
-`PI_CODING_AGENT_DIR`. The extension has no npm runtime dependencies; tests run
-with `npm test` (`node --test`).
+`PI_CODING_AGENT_DIR`. The extension file imports only host types and Node
+builtins, while the package depends on `@tmustier/pi-agent-teams` `0.5.5`;
+tests run with `npm test` (`node --test`).
 
 ## Using the skill
 
@@ -619,20 +657,23 @@ Paste into a fresh Pi session (with `pi` runnable; if it is missing, check the
 PATH locations above first):
 
 > Install the Pi package from https://github.com/super617/pi-develop-skill and
-> its documented swarm plugin, then verify both.
+> verify it.
 
 An agent following this instruction should:
 
 1. Run the one-command install:
 
    ```sh
-   pi install git:github.com/super617/pi-develop-skill && pi install npm:@tmustier/pi-agent-teams && pi list
+   pi install git:github.com/super617/pi-develop-skill && pi list
    ```
 
-2. Confirm both packages appear in the `pi list` output and that the skill
-   file is installed under the Pi agent directory.
-3. In a Pi session, verify the plugin is loaded: `/team id` prints the current
-   team info, an agent can call the `teams` tool, and `/swarm` is available.
+2. Confirm the package appears in the `pi list` output and that the skill
+   file is installed under the Pi agent directory. `@tmustier/pi-agent-teams`
+   `0.5.5` is installed automatically as a package dependency; do not install
+   it separately.
+3. In a Pi session, verify the bundle is loaded: an agent can call the `teams`
+   tool, `/swarm` is available, and `/swarm-gate` reports status. Open a new
+   session (or run `/reload`) after installation.
 4. If the plugin cannot be installed or is unavailable, state that limitation
    and use the single-agent + independent reviewer fallback documented above.
 
