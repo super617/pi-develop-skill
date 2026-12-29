@@ -12,6 +12,7 @@ interface SwarmConfig {
 	preDelegateBudget: number;
 	progressInterval: number;
 	progressGrace: number;
+	staleWorkerGuard: boolean;
 }
 
 const MODES: GateMode[] = ["strict", "warn", "off"];
@@ -22,6 +23,8 @@ const DEFAULT_REANCHOR_INTERVAL = 10;
 const DEFAULT_PRE_DELEGATE_BUDGET = 3;
 const DEFAULT_PROGRESS_INTERVAL = 10;
 const DEFAULT_PROGRESS_GRACE = 3;
+const DEFAULT_STALE_WORKER_GUARD = true;
+const STALE_GUARD_ACTIONS = new Set(["delegate", "task_assign", "member_spawn"]);
 const GATE_TOOLS = new Set(["edit", "write"]);
 const SUBSTANTIVE_TOOLS = new Set(["bash", "codemode", "ctx_execute", "ctx_batch"]);
 const DELEGATE_ACTIONS = new Set(["delegate", "task_assign"]);
@@ -63,6 +66,15 @@ function parseMode(value: unknown): GateMode | undefined {
 	return (MODES as string[]).includes(normalized) ? (normalized as GateMode) : undefined;
 }
 
+function parseBooleanFlag(value: unknown): boolean | undefined {
+	if (typeof value === "boolean") return value;
+	if (typeof value !== "string") return undefined;
+	const normalized = value.trim().toLowerCase();
+	if (normalized === "1" || normalized === "true" || normalized === "on") return true;
+	if (normalized === "0" || normalized === "false" || normalized === "off") return false;
+	return undefined;
+}
+
 function agentDir(): string {
 	return process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
 }
@@ -85,6 +97,7 @@ function loadFileConfig(): Partial<SwarmConfig> {
 			preDelegateBudget: parseNonNegativeInt(parsed.preDelegateBudget),
 			progressInterval: parseNonNegativeInt(parsed.progressInterval),
 			progressGrace: parseNonNegativeInt(parsed.progressGrace),
+			staleWorkerGuard: parseBooleanFlag(parsed.staleWorkerGuard),
 		};
 	} catch {
 		return {};
@@ -114,7 +127,11 @@ function loadConfig(): SwarmConfig {
 		parseNonNegativeInt(process.env.PI_SWARM_PROGRESS_GRACE) ??
 		file.progressGrace ??
 		DEFAULT_PROGRESS_GRACE;
-	return { mode, defaultModel, reanchorInterval, preDelegateBudget, progressInterval, progressGrace };
+	const staleWorkerGuard =
+		parseBooleanFlag(process.env.PI_SWARM_STALE_WORKER_GUARD) ??
+		file.staleWorkerGuard ??
+		DEFAULT_STALE_WORKER_GUARD;
+	return { mode, defaultModel, reanchorInterval, preDelegateBudget, progressInterval, progressGrace, staleWorkerGuard };
 }
 
 function buildPromptSection(defaultModel?: string): string {
@@ -125,28 +142,21 @@ function buildPromptSection(defaultModel?: string): string {
 		"## Swarm workflow (mandatory, always on)",
 		"These rules apply to every task, including pure Q&A.",
 		"1. Evaluate and decompose requirements; write a plan/contract before editing (goal/non-goals, owned/forbidden files, acceptance checks, budget): first call `swarm_plan` with severity triage (trivial|small|medium|large), triageRationale, restated taskSummary, steps, acceptance. Show the plan preview and wait for user feedback/approval before delegation; re-plan if feedback changes the task. Pure Q&A still evaluates before answering; only trivial answers skip a team; never self-certify results.",
-		"2. Iron rule: independent tasks (e.g. debugging, verification, install checks) MUST be parallel-delegated to separate sub-agents; the lead coordinates rather than implements;",
-		"   the lead MUST NOT execute them itself — only read-only planning/contract work and post-delivery diff review/acceptance verification, plus lightweight read-only checks within the pre-delegation budget.",
-		"   In strict mode lead `edit`/`write` stays blocked at all times, even after delegation; `bash`/`codemode`/`ctx_execute`/`ctx_batch` are blocked before delegation after the configured budget (default 3; 0 blocks immediately), and external writes are not covered (workflow guard, not a sandbox or security boundary). Use /swarm-gate warn|off only if the user explicitly asks to override.",
+		"2. Iron rule: independent tasks (e.g. debugging, verification, install checks) MUST be parallel-delegated to separate sub-agents; the lead coordinates rather than implements; the lead MUST NOT execute them itself — only read-only planning/contract work and post-delivery diff review/acceptance verification, plus lightweight read-only checks within the pre-delegation budget. In strict mode lead `edit`/`write` stays blocked at all times, even after delegation; `bash`/`codemode`/`ctx_execute`/`ctx_batch` are blocked before delegation after the configured budget (default 3; 0 blocks immediately), and external writes are not covered (workflow guard, not a sandbox or security boundary). Use /swarm-gate warn|off only if the user explicitly asks to override.",
 		"3. Lead and implementing sub-agent discuss disagreements with static analysis (source/diff/type checks, no speculation) and reach consensus before implementing changes. Mark unresolved items OPEN or BLOCKED; never resolve by rank.",
 		"4. " + modelLine,
-		"5. Every delegation packet must contain:",
-		"   goal and non-goals; owned files and forbidden files/actions; read-first references; deliverable paths;",
-		"   verification commands and stop condition; tool-call budget; and a final-message limit.",
-		"6. Stale-task hygiene and teardown: close completed/obsolete tasks; verify worker active task ids with `member_status`.",
-		"   Before the final answer, if any teammate is online, call `teams` action `team_done` (use all:true only to force past in-progress tasks).",
-		"   Never leave workers online; use `/team cleanup` only when removing the team directory or worktrees; it does not replace `team_done`.",
-		"7. After implementation, a SEPARATE sub-agent (fresh context, not the implementer) runs objective functional tests AND stress tests.",
-		"   It makes no code edits and reports ONLY measured results/evidence: commands, raw outputs, pass/fail, and limits.",
-		"8. Strictly preserve existing functionality: run existing/regression tests and previously working cases.",
-		"   Any regression blocks acceptance; revert cleanly on failure.",
-		"9. The lead verifies evidence and reruns key checks; commit only after consensus and all gates pass (only when authorized or part of the task).",
-		"   Report progress at milestones (verified facts / unverified / next step) and do not silently chain many tool calls; report verified vs unverified items and models used; never claim unmeasured results.",
+		"5. Every delegation packet must contain: goal and non-goals; owned files and forbidden files/actions; read-first references; deliverable paths; verification commands and stop condition; tool-call budget; and a final-message limit.",
+		"6. Stale-task hygiene and teardown: close completed/obsolete tasks; verify worker active task ids with `member_status`. Before the final answer, if any teammate is online, call `teams` action `team_done` (use all:true only to force past in-progress tasks). Never leave workers online; use `/team cleanup` only when removing the team directory or worktrees; it does not replace `team_done`.",
+		"7. After implementation, a SEPARATE sub-agent (fresh context, not the implementer) runs objective functional tests AND stress tests. It makes no code edits and reports ONLY measured results/evidence: commands, raw outputs, pass/fail, and limits.",
+		"8. Strictly preserve existing functionality: run existing/regression tests and previously working cases. Any regression blocks acceptance; revert cleanly on failure.",
+		"9. The lead verifies evidence and reruns key checks; commit only after consensus and all gates pass (only when authorized or part of the task). Report progress at milestones (verified facts / unverified / next step) and do not silently chain many tool calls; report verified vs unverified items and models used; never claim unmeasured results.",
 		"10. After each worker reports, call `swarm_review` with worker, result summary, raw evidence, accept/rework/escalate judgment and rationale before team_done or the final answer.",
-		"11. Strict teams mode: spawn workers only with `teams({action:\"member_spawn\", name:\"...\", planRequired:true})` and delegate tasks only with explicit registered assignees.",
-		"   Wait for each worker's `plan_approval_request`, review the plan, and call `plan_approve` or `plan_reject` until consensus; workers stay read-only until approved.",
-		"   Workers message the lead via `team_message` for clarification; task packets list allowed scope and any out-of-plan/consequential side-effect action that must be messaged to the lead and agreed before execution.",
+		"11. Strict teams mode: spawn workers only with `teams({action:\"member_spawn\", name:\"...\", planRequired:true})` and delegate tasks only with explicit registered assignees. Wait for each worker's `plan_approval_request`, review the plan, and call `plan_approve` or `plan_reject` until consensus; workers stay read-only until approved. Workers message the lead via `team_message` for clarification; task packets list allowed scope and any out-of-plan/consequential side-effect action that must be messaged to the lead and agreed before execution.",
 		"12. If the `teams` tool is absent from the available tools, tell the user delegation is unavailable instead of doing the work yourself.",
+		"13. Expensive/side-effecting ops (builds, flashes, deploys, long test suites, package rebuilds): declare a budget in `swarm_plan` (`expensiveOps` e.g. `build: max 1`, `flash: max 1`) and `preBuildChecks`; freeze the design and get plan approval before the first build; run offline checks (unit tests, self-test matrix, static checks such as `bash -n` / `systemd-analyze verify`) first; never rebuild/reflash per small tweak; if a build/verify fails, go back to offline validation and report instead of starting another expensive cycle; exceeding the budget needs explicit user approval; check packaging couplings (version bumps, prebuilt deps, full-rebuild triggers) before building.",
+		"14. One active writer per tree/device: before handoff kill/suspend old workers and verify no stray build processes remain; never start a build if another worker or process may still be running one. Stale idle online workers are blocked from new spawns/delegations until shut down (member_shutdown/member_kill) or the team is closed (team_done).",
+		"15. First-run/first-boot state: defaults are transitional; if behavior depends on setup (timezone/locale/account/region), make it react to later config changes (watcher/trigger) and test both before-setup and after-setup states. Call out boot-only logic as a risk.",
+		"16. Stop condition: when the plan's `stopCondition` is met or an expensive budget is exhausted, stop and report verified/unverified instead of looping.",
 	].join("\n");
 }
 
@@ -161,8 +171,12 @@ function buildSoloPromptSection(defaultModel?: string): string {
 		"4. Report progress at milestones (verified facts / unverified / next step); do not silently chain many tool calls. Solo/multica only reminds, never hard-blocks.",
 		"5. Report verified vs unverified items and any limits; never claim unmeasured results.",
 		"6. Do not create child issues just to satisfy this workflow; follow multica-platform skill rules if applicable and split only when its sub-issue criteria are met.",
+		"7. Expensive/side-effecting ops (builds, flashes, deploys, long test suites, package rebuilds): declare a budget in `swarm_plan` (`expensiveOps` e.g. `build: max 1`, `flash: max 1`) and `preBuildChecks`; freeze the design and get plan approval before the first build; run offline checks (unit tests, self-test matrix, static checks such as `bash -n` / `systemd-analyze verify`) first; never rebuild/reflash per small tweak; if a build/verify fails, go back to offline validation and report instead of starting another expensive cycle; exceeding the budget needs explicit user approval; check packaging couplings (version bumps, prebuilt deps, full-rebuild triggers) before building.",
+		"8. One active writer per tree/device: before handoff kill/suspend old workers and verify no stray build processes remain; never start a build if another worker or process may still be running one.",
+		"9. First-run/first-boot state: defaults are transitional; if behavior depends on setup (timezone/locale/account/region), make it react to later config changes (watcher/trigger) and test both before-setup and after-setup states. Call out boot-only logic as a risk.",
+		"10. Stop condition: when the plan's `stopCondition` is met or an expensive budget is exhausted, stop and report verified/unverified instead of looping.",
 	];
-	if (defaultModel) lines.push(`7. Default model hint: use \`${defaultModel}\` unless the user specifies another.`);
+	if (defaultModel) lines.push(`11. Default model hint: use \`${defaultModel}\` unless the user specifies another.`);
 	lines.push("Use /swarm-gate warn|off only if the user explicitly asks to override.");
 	return lines.join("\n");
 }
@@ -309,32 +323,96 @@ interface TeamState {
 	onlineWorkers: number;
 	pending: number;
 	inProgress: number;
+	onlineWorkerNames: string[];
+	inProgressAssignees: Set<string>;
+}
+
+function emptyTeamState(): TeamState {
+	return { onlineWorkers: 0, pending: 0, inProgress: 0, onlineWorkerNames: [], inProgressAssignees: new Set<string>() };
 }
 
 function readTeamState(sessionId: string | undefined): TeamState {
-	const empty = { onlineWorkers: 0, pending: 0, inProgress: 0 };
+	const empty = emptyTeamState();
 	if (!sessionId) return empty;
 	const teamDir = join(agentDir(), "teams", sessionId);
+	let onlineWorkerNames: string[] = [];
+	let taskListId = sessionId;
 	try {
 		const config = JSON.parse(readFileSync(join(teamDir, "config.json"), "utf8"));
 		const members = Array.isArray(config?.members) ? config.members : [];
-		const onlineWorkers = members.filter((m: any) => m?.role === "worker" && m?.status === "online").length;
-		const taskListId = typeof config?.taskListId === "string" && config.taskListId ? config.taskListId : sessionId;
-		let pending = 0;
-		let inProgress = 0;
+		onlineWorkerNames = members
+			.filter((m: any) => m?.role === "worker" && m?.status === "online")
+			.map((m: any) => (typeof m?.name === "string" ? m.name.trim() : ""))
+			.filter((name: string) => name.length > 0);
+		taskListId = typeof config?.taskListId === "string" && config.taskListId ? config.taskListId : sessionId;
+	} catch {
+		return empty;
+	}
+	let pending = 0;
+	let inProgress = 0;
+	const inProgressAssignees = new Set<string>();
+	try {
 		const tasksDir = join(teamDir, "tasks", taskListId);
 		for (const name of readdirSync(tasksDir)) {
 			if (!name.endsWith(".json")) continue;
 			try {
 				const task = JSON.parse(readFileSync(join(tasksDir, name), "utf8"));
 				if (task?.status === "pending") pending += 1;
-				else if (task?.status === "in_progress") inProgress += 1;
+				else if (task?.status === "in_progress") {
+					inProgress += 1;
+					const raw = [task?.assignee, task?.owner, task?.assignedTo].find(
+						(value: unknown) => typeof value === "string" && value.trim().length > 0,
+					);
+					if (typeof raw === "string") inProgressAssignees.add(raw.trim());
+				}
 			} catch {}
 		}
-		return { onlineWorkers, pending, inProgress };
 	} catch {
-		return empty;
+		// Missing or unreadable task files leave the task counts at zero.
 	}
+	return { onlineWorkers: onlineWorkerNames.length, pending, inProgress, onlineWorkerNames, inProgressAssignees };
+}
+
+function readStateFromCtx(ctx: any): TeamState | undefined {
+	try {
+		const sessionId = ctx?.sessionManager?.getSessionId?.();
+		if (typeof sessionId !== "string" || !sessionId) return undefined;
+		return readTeamState(sessionId);
+	} catch {
+		return undefined;
+	}
+}
+
+function collectTargetedWorkers(action: string, input: any): Set<string> {
+	const names = new Set<string>();
+	const add = (value: unknown): void => {
+		const sanitized = sanitizeWorkerName(value);
+		if (sanitized) names.add(sanitized);
+	};
+	if (action === "delegate") {
+		const tasks = Array.isArray(input?.tasks) ? input.tasks : [];
+		for (const task of tasks) add(task?.assignee);
+	} else if (action === "task_assign") {
+		add(input?.assignee);
+	} else if (action === "member_spawn") {
+		add(input?.name);
+	}
+	return names;
+}
+
+function findStaleOnlineWorkers(state: TeamState, targeted: Set<string>): string[] {
+	const busy = new Set<string>();
+	for (const assignee of state.inProgressAssignees) {
+		const sanitized = sanitizeWorkerName(assignee);
+		if (sanitized) busy.add(sanitized);
+	}
+	return state.onlineWorkerNames.filter((name) => {
+		const sanitized = sanitizeWorkerName(name);
+		if (!sanitized) return false;
+		if (targeted.has(sanitized)) return false;
+		if (busy.has(sanitized)) return false;
+		return true;
+	});
 }
 
 export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
@@ -344,12 +422,24 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 	const preDelegateBudget = config.preDelegateBudget;
 	const progressInterval = config.progressInterval;
 	const progressGrace = config.progressGrace;
+	const staleWorkerGuard = config.staleWorkerGuard;
 
 	let sessionMode: GateMode | undefined;
 	let multicaDetected = false;
 	let planned = false;
 	let planRecord:
-		| { severity: string; triageRationale: string; taskSummary: string; goal: string; steps: string[]; acceptance: string[]; nonGoals: string[] }
+		| {
+				severity: string;
+				triageRationale: string;
+				taskSummary: string;
+				goal: string;
+				steps: string[];
+				acceptance: string[];
+				nonGoals: string[];
+				stopCondition?: string;
+				expensiveOps: string[];
+				preBuildChecks: string[];
+			}
 		| undefined;
 	let pendingPlanPreview = false;
 	let lastReview:
@@ -444,6 +534,9 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 					nonGoals: {
 						anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
 					},
+					stopCondition: { type: "string", minLength: 1 },
+					expensiveOps: { anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }] },
+					preBuildChecks: { anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }] },
 				},
 				required: ["severity", "triageRationale", "taskSummary", "goal", "steps", "acceptance"],
 				additionalProperties: false,
@@ -475,6 +568,43 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 						return { isError: true, content: [{ type: "text", text: "Invalid swarm_plan: nonGoals must be a string or array of strings." }] };
 					}
 				}
+				let stopCondition: string | undefined;
+				const rawStopCondition = params?.stopCondition;
+				if (rawStopCondition !== undefined && rawStopCondition !== null) {
+					if (typeof rawStopCondition !== "string" || !rawStopCondition.trim()) {
+						return { isError: true, content: [{ type: "text", text: "Invalid swarm_plan: stopCondition must be a non-empty string when provided." }] };
+					}
+					stopCondition = rawStopCondition.trim();
+				}
+				const normalizeOptionalList = (value: unknown, field: string): string[] | { error: string } => {
+					if (value === undefined || value === null) return [];
+					if (typeof value === "string") {
+						if (!value.trim()) return { error: `Invalid swarm_plan: ${field} string must be non-empty.` };
+						return [value.trim()];
+					}
+					if (Array.isArray(value)) {
+						if (value.length < 1) return { error: `Invalid swarm_plan: ${field} array must contain at least one non-empty string.` };
+						const out: string[] = [];
+						for (const item of value) {
+							if (typeof item !== "string" || !item.trim()) {
+								return { error: `Invalid swarm_plan: ${field} entries must be non-empty strings.` };
+							}
+							out.push(item.trim());
+						}
+						return out;
+					}
+					return { error: `Invalid swarm_plan: ${field} must be a string or array of non-empty strings.` };
+				};
+				const parsedExpensiveOps = normalizeOptionalList(params?.expensiveOps, "expensiveOps");
+				if (!Array.isArray(parsedExpensiveOps)) {
+					return { isError: true, content: [{ type: "text", text: parsedExpensiveOps.error }] };
+				}
+				const expensiveOps = parsedExpensiveOps;
+				const parsedPreBuildChecks = normalizeOptionalList(params?.preBuildChecks, "preBuildChecks");
+				if (!Array.isArray(parsedPreBuildChecks)) {
+					return { isError: true, content: [{ type: "text", text: parsedPreBuildChecks.error }] };
+				}
+				const preBuildChecks = parsedPreBuildChecks;
 				if (!severity) {
 					return { isError: true, content: [{ type: "text", text: `Invalid swarm_plan: severity is required and must be one of ${SEVERITIES.join(", ")}.` }] };
 				}
@@ -494,7 +624,7 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 					return { isError: true, content: [{ type: "text", text: "Invalid swarm_plan: acceptance must be a non-empty array of non-empty strings." }] };
 				}
 				planned = true;
-				planRecord = { severity, triageRationale, taskSummary, goal, steps, acceptance, nonGoals };
+				planRecord = { severity, triageRationale, taskSummary, goal, steps, acceptance, nonGoals, stopCondition, expensiveOps, preBuildChecks };
 				if (teamsAvailable() && effectiveMode() === "strict") pendingPlanPreview = true;
 				const lines = [
 					`Plan recorded (severity: ${severity}; ${steps.length} step(s), ${acceptance.length} acceptance check(s)).`,
@@ -503,13 +633,29 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 					`Task summary: ${taskSummary}`,
 					`Goal: ${goal}`,
 					...(nonGoals.length ? [`Non-goals: ${nonGoals.join("; ")}`] : []),
+					...(stopCondition ? [`Stop condition: ${stopCondition}`] : []),
+					...(expensiveOps.length ? [`Expensive ops: ${expensiveOps.join("; ")}`] : []),
+					...(preBuildChecks.length ? [`Pre-build checks: ${preBuildChecks.join("; ")}`] : []),
 					`Steps: ${steps.join(" | ")}`,
 					`Acceptance: ${acceptance.join(" | ")}`,
 					"Plan preview: share this plan with the user and wait for user feedback/approval before execution/delegation.",
 				];
 				return {
 					content: [{ type: "text", text: lines.join("\n") }],
-					details: { planned: true, severity, triageRationale, taskSummary, goal, steps, acceptance, nonGoals, pendingUserFeedback: pendingPlanPreview },
+					details: {
+						planned: true,
+						severity,
+						triageRationale,
+						taskSummary,
+						goal,
+						steps,
+						acceptance,
+						nonGoals,
+						stopCondition,
+						expensiveOps,
+						preBuildChecks,
+						pendingUserFeedback: pendingPlanPreview,
+					},
 				};
 			},
 		});
@@ -622,6 +768,23 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 					pendingPlanRequiredSpawns.set(event.toolCallId, event?.input?.planRequired === true);
 				} else {
 					pendingPlanRequiredSpawns.delete(event.toolCallId);
+				}
+			}
+			if (staleWorkerGuard && teamsAvailable() && STALE_GUARD_ACTIONS.has(action) && (mode === "strict" || mode === "warn")) {
+				const state = readStateFromCtx(ctx);
+				if (state) {
+					const targeted = collectTargetedWorkers(action, event?.input);
+					const stale = findStaleOnlineWorkers(state, targeted);
+					if (stale.length > 0) {
+						const names = stale.join(", ");
+						const message =
+							`Swarm gate (${mode}): stale idle online teammate(s) ${names} have no in_progress task. ` +
+							`Before spawning or delegating new work, stop them with teams({action:"member_shutdown", name:"${stale[0]}"}) or member_kill ` +
+							`(or close the team with team_done), and verify no stray build processes remain; one active writer per tree/device. ` +
+							`Override via /swarm-gate or PI_SWARM_STALE_WORKER_GUARD=0.`;
+						if (mode === "strict") return { block: true, reason: message };
+						notify(ctx, message, "warning");
+					}
 				}
 			}
 			if (mode === "strict" && teamsAvailable()) {
@@ -927,6 +1090,7 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 						`preDelegateBudget=${preDelegateBudget}`,
 						`progressInterval=${progressInterval}`,
 						`progressGrace=${progressGrace}`,
+						`staleWorkerGuard=${staleWorkerGuard}`,
 						`defaultModel=${defaultModel ?? "none"}`,
 					].join(" "),
 				);

@@ -88,7 +88,17 @@ delegating only to explicit registered assignees (no auto-spawn via `delegate`),
 and reviewing each worker's `plan_approval_request` with `plan_approve` or
 `plan_reject` until consensus; workers stay read-only until approved, use
 `team_message` for clarification, and task packets must list allowed scope plus
-any out-of-plan/consequential side-effect action needing lead approval. The
+any out-of-plan/consequential side-effect action needing lead approval.
+`swarm_plan` also accepts optional `stopCondition`, `expensiveOps` (string or
+string array, e.g. `build: max 1`, `flash: max 1`) and `preBuildChecks` (string
+or string array) fields, shown in the plan preview/details; they stay optional
+for backward compatibility. In strict mode `staleWorkerGuard` (default `true`;
+env `PI_SWARM_STALE_WORKER_GUARD`, JSON key `staleWorkerGuard`) blocks teams
+`delegate`/`task_assign`/`member_spawn` when the session team has online
+workers with no `in_progress` task that the call does not target, naming them
+and asking for `member_shutdown`/`member_kill`/`team_done` first; targeting the
+idle worker is allowed, workers with an `in_progress` task are allowed, and
+warn mode only notifies. The
 companion plugin enforces only the initial per-worker plan mode: later
 out-of-plan/consequential actions rely on task instructions,
 `team_message`/lead review and `swarm_review`, not a hard per-action sandbox,
@@ -188,8 +198,11 @@ Before delegating, write a short plan capturing:
 - **Interfaces**: shared names, formats, function signatures, file locations.
 - **File ownership** per worker, and files/actions forbidden to each.
 - **Acceptance criteria**: exact commands, expected outputs and thresholds.
-- **Stop conditions** and risk/rollback plan.
-- **Budget** per worker (tool-call cap or time box).
+- **Stop conditions** and risk/rollback plan; declare when to stop as
+  `stopCondition`.
+- **Budget** per worker (tool-call cap or time box); for expensive or
+  side-effecting operations declare `expensiveOps` (e.g. `build: max 1`,
+  `flash: max 1`) and the offline checks in `preBuildChecks`.
 - **Final report format** expected from each worker.
 - **Consensus and verification plan**: static-analysis consensus before
   changes; separate fresh-context functional tester reporting only measured
@@ -434,6 +447,78 @@ service — anything with a real-world effect — apply these safeguards briefly
   skills; reference them only through the environment or an external secret
   store.
 
+## Design freeze and expensive operations
+
+Expensive or side-effecting operations (builds, flashes, device writes,
+deploys, package installs, releases) get an explicit budget and a frozen
+design before the first cycle:
+
+- **Declare the budget up front.** In the plan, declare `expensiveOps` (string
+  or string array, e.g. `build: max 1`, `flash: max 1`), `preBuildChecks`
+  (string or string array of the cheapest offline checks to run first) and
+  `stopCondition`. When the swarm gate extension is active these are optional
+  `swarm_plan` fields shown in the plan preview/details; keep them optional for
+  backward compatibility.
+- **Design freeze before the first build.** Agree the design and get plan
+  approval before the first build or flash. One expensive cycle per approved
+  design, not one per tweak.
+- **Validate offline first.** Run the selected `preBuildChecks`: unit tests, a
+  self-test matrix, `bash -n`, `systemd-analyze verify` or equivalent cheap
+  checks. Never rebuild or reflash for each tweak.
+- **Failed build or verification loops back.** Return to offline validation
+  and reporting instead of immediately re-running the expensive operation.
+- **Check packaging couplings before building.** Version bumps, prebuilt
+  dependencies and full-rebuild triggers can turn a one-line edit into a full
+  rebuild; verify the coupling before spending an expensive cycle.
+- **Budget exhaustion is a stop.** Exceeding the declared budget requires
+  explicit user approval to continue. Stop when `stopCondition` is met or the
+  budget is exhausted, and report verified vs unverified plus what remains.
+
+## One writer, stale workers and handoff hygiene
+
+- A shared tree, workspace, build cache or physical device has exactly one
+  active writer at a time; parallel work uses disjoint files or worktrees.
+- Before a build or handoff, stop or suspend old workers and check no stray
+  build processes remain (for example with `ps`). A leftover worker or build
+  can overwrite artifacts or contend for the device.
+- The always-on gate extension's `staleWorkerGuard` (default `true`; env
+  `PI_SWARM_STALE_WORKER_GUARD` `0`/`false`/`off` disables, `1`/`true`/`on`
+  enables; JSON key `staleWorkerGuard`): in strict mode, a teams
+  `delegate`/`task_assign`/`member_spawn` call is blocked when the session team
+  has online worker(s) with no `in_progress` task that this call does not
+  target; the message names them and instructs `member_shutdown`/`member_kill`/
+  `team_done` first. Targeting the idle worker is allowed, and workers with an
+  `in_progress` task (parallel work) are allowed. In warn mode it notifies
+  without blocking.
+- Handoff reports state what was verified vs unverified, artifact locations
+  and identities, and confirm old workers are stopped and no stray build
+  processes remain.
+
+## First-run / first-boot state transitions
+
+- First-run/first-boot defaults are transitional. A default chosen before
+  setup exists, or with no configuration, must not silently persist after the
+  user or configuration changes it.
+- Make setup-dependent behavior react to later configuration changes (derive
+  behavior at use time, observe config state, or migrate) rather than baking
+  the initial default into permanent state.
+- Test both states explicitly: before setup and after setup (after changing the
+  configuration), and report which state each check covered.
+
+## Churn postmortem checklist
+
+Stop and fix the process when any of these appear:
+
+- the same artifact was rebuilt more than once without an approved design
+  change;
+- a version or configuration value flip-flops between builds;
+- builds were killed mid-run;
+- concurrent or stale workers touched the same tree or device;
+- behavior depends on a boot-only configuration value.
+
+Record the cause and the process fix (budget, design freeze, offline check,
+stale-worker cleanup, reactive configuration) before continuing.
+
 ## Compact domain examples
 
 ### Example 1: software feature across modules
@@ -475,6 +560,8 @@ Checklist (command -> expected):
 | Build / tests | project's documented command | 0 errors; warnings within policy |
 | Artifacts | `sha256sum <artifact>` | matches recorded identity |
 | Regression | existing test suite / cases | previously passing cases still pass |
+| Expensive ops | declared `expensiveOps` / `preBuildChecks` / `stopCondition` | offline checks first, one cycle per approved design, budget respected |
+| Churn and stale workers | no artifact rebuilt >1 without approved change; `ps` shows no stray build | old workers stopped; stop and fix the process on churn |
 
 Final report template:
 

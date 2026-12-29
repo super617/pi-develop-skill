@@ -128,6 +128,9 @@ The right column lists ideas, not features currently implemented.
   cost-tier assignment per role, cheap-worker vs strong-reviewer tradeoffs,
   escalation triggers, and budget caps.
 - Generic safety rules for optional external side effects.
+- Design freeze and expensive-operation budgets, single-writer/stale-worker
+  handoff hygiene, first-run/first-boot state transitions, and a churn
+  postmortem checklist.
 - Compact examples and a final report template.
 
 Routing: the skill is triggered when a task spans multiple files or modules,
@@ -420,6 +423,9 @@ flowchart TD
 | Dependencies | Order units or freeze the interface both sides agree on | Dependent unit does not start on a moving interface |
 | Shared resources | Device, rig, control channel, build cache, dataset: exactly one owner at a time; others read-only, no access | Single-writer lock recorded |
 | Stale tasks | Close obsolete pending and in-progress tasks before a new round; confirm new task picked up, not older queued one; if in doubt, stop and respawn | Only current tasks remain active |
+| Expensive-operation budget | `expensiveOps` budget (e.g. `build: max 1`, `flash: max 1`), `preBuildChecks` offline checks, `stopCondition`; design frozen and plan approved before the first build; explicit user approval to exceed budget | At most one expensive cycle per approved design; offline checks before building |
+| Handoff hygiene | One active writer per shared tree/device; before handoff stop/suspend old workers and check `ps` for stray build processes | No concurrent or stale workers; no running build |
+| First-run / first-boot | Defaults are transitional; setup-dependent behavior reacts to later config changes; test before-setup and after-setup states | Both states measured and recorded |
 
 #### Stage 2: Delegation packet and monitoring
 
@@ -432,8 +438,8 @@ Every delegated task text contains these 8 fields in order:
 | 3 | Read-first references | Exact files, logs, specifications, or commands so the worker does not rediscover context |
 | 4 | Environment, model, and tool assumptions | Runtime, versions, tool availability, assigned model or tier |
 | 5 | Deliverables | Exact file locations or artifacts expected |
-| 6 | Verification commands | Expected results, pass thresholds, and exact stop condition on failure |
-| 7 | Budget and stop rule | Max tool calls or time box; when reached, stop investigating and report what is known |
+| 6 | Verification commands | Expected results, pass thresholds, and the exact stop condition on failure and `stopCondition` |
+| 7 | Budget and stop rule | Max tool calls or time box; when reached, stop investigating and report what is known; for expensive operations list `expensiveOps` (e.g. `build: max 1`, `flash: max 1`) and `preBuildChecks` offline validation; exceeding budget needs user approval |
 | 8 | Final message limit | Short limit, e.g. under 200 words with file locations and verified/unverified split |
 
 Post-spawn checks and stall handling:
@@ -463,6 +469,9 @@ Post-spawn checks and stall handling:
 | Bounded reads | Inspect large logs in chunks; cap loops and allocations | Chunked reads or bounded output |
 | No secrets in output | Keep credentials, account identifiers, and private locations out of code, logs, reports | Grep output for secrets before reporting |
 | Language | Match user language; keep code, comments, and committed docs in repository language | Repository convention followed |
+| Design freeze and offline first | Freeze design and wait for plan approval before the first build/flash; run `preBuildChecks` first (unit tests, self-test matrix, `bash -n`, `systemd-analyze verify`); never rebuild or reflash per tweak; failed build/verify goes back to offline validation and reporting; exceeding `expensiveOps` budget needs user approval; check packaging couplings (version bumps, prebuilt deps, full-rebuild triggers) before building | At most one expensive cycle per approved design; budget approval before exceeding |
+| Single writer and handoff | One active writer per shared tree/device; before handoff stop/suspend old workers and check `ps` for stray build processes; strict `staleWorkerGuard` blocks calls when untargeted idle online workers remain | No stray build process or old worker |
+| First-run / first-boot | Treat first-run/first-boot defaults as transitional; make setup-dependent behavior react to later config changes; test before-setup and after-setup states separately | Both states measured and recorded |
 
 #### Stage 4: Independent review and consensus
 
@@ -510,6 +519,13 @@ result) to the owner, rework, and rerun gates from gate 1.
 | 5 | Two failed rounds in same direction | Change the hypothesis or the measurement; do not iterate blindly in code | Direction or metric changes |
 | 6 | Revert or mark experimental | Record what was tried, measured result, and why rejected | Failed attempt retained in log or report |
 | 7 | Reopen closed items | Reopen whenever new data contradicts a previous conclusion | Previous conclusion withdrawn explicitly |
+
+Churn postmortem: stop and fix the process when any of these appear — the same
+artifact was rebuilt more than once without an approved design change, a version
+or config value flip-flops, builds were killed mid-run, concurrent or stale
+workers touched the same tree or device, or behavior depends on a boot-only
+config value. Record the cause and the process fix (budget, design freeze,
+offline check, stale-worker cleanup, reactive config) before continuing.
 
 #### Stage 7: Model and cost routing
 
@@ -819,6 +835,34 @@ interactive strict mode until the lead reports to the user. Set
 `PI_SWARM_PROGRESS_GRACE` / `progressGrace` to tune the grace calls. Solo/Multica
 and warn modes only remind, never hard-block.
 
+`swarm_plan` also accepts optional `stopCondition`, `expensiveOps` (string or
+string array, e.g. `build: max 1`, `flash: max 1`) and `preBuildChecks` (string
+or string array) fields; they are shown in the plan preview/details and stay
+optional for backward compatibility. Prompt rules added to the interactive and
+solo sections require a declared budget (`expensiveOps`) and `preBuildChecks`
+for expensive/side-effecting operations, design freeze and plan approval before
+the first build, offline validation first (unit tests, self-test matrix,
+`bash -n`, `systemd-analyze verify`), never rebuilding/reflashing per tweak,
+returning a failed build/verification to offline validation and reporting,
+explicit user approval before exceeding the budget, and checking packaging
+couplings (version bumps, prebuilt dependencies, full-rebuild triggers) before
+building. They also require one active writer per tree/device, killing or
+suspending old workers and checking no stray build processes remain before
+handoff, treating first-run/first-boot defaults as transitional (make
+setup-dependent behavior react to later config changes and test before-setup and
+after-setup states), and stopping when `stopCondition` is met or the budget is
+exhausted while reporting verified vs unverified.
+
+`staleWorkerGuard` (boolean, default `true`; env `PI_SWARM_STALE_WORKER_GUARD`
+with `0`/`false`/`off` to disable and `1`/`true`/`on` to enable; JSON key
+`staleWorkerGuard`; shown in `/swarm-gate` status): in strict mode, on teams
+`delegate`/`task_assign`/`member_spawn`, if the session team has online
+worker(s) with no `in_progress` task that this call does not target, the call
+is blocked with a message naming them and instructing
+`member_shutdown`/`member_kill`/`team_done` first. Targeting the idle worker is
+allowed, and workers with an `in_progress` task (parallel work) are allowed;
+it can be disabled via env/file, and warn mode notifies without blocking.
+
 Before settling, the extension also reads the current session's team state
 from `<agentDir>/teams/<sessionId>`. If any teammate is still online or any
 task is pending/in-progress, it appends one reminder to verify `member_status`
@@ -830,11 +874,13 @@ Change the session mode with `/swarm-gate` (status) or
 `/swarm-gate strict|warn|off`. Configuration precedence is session command >
 environment (`PI_SWARM_GATE_MODE`, `PI_SWARM_DEFAULT_MODEL`,
 `PI_SWARM_REANCHOR_INTERVAL`, `PI_SWARM_PRE_DELEGATE_BUDGET`,
-`PI_SWARM_PROGRESS_INTERVAL`, `PI_SWARM_PROGRESS_GRACE`) > optional JSON file
+`PI_SWARM_PROGRESS_INTERVAL`, `PI_SWARM_PROGRESS_GRACE`,
+`PI_SWARM_STALE_WORKER_GUARD`) > optional JSON file
 `<agentDir>/swarm-workflow.json` (`mode`, `defaultModel`, `reanchorInterval`,
-`preDelegateBudget`, `progressInterval`, `progressGrace`) > default (`strict`,
-no default model, 10-call re-anchor interval, 3-call pre-delegation budget,
-10-call progress interval with 3 grace calls). `<agentDir>`
+`preDelegateBudget`, `progressInterval`, `progressGrace`, `staleWorkerGuard`) >
+default (`strict`, no default model, 10-call re-anchor interval, 3-call
+pre-delegation budget, 10-call progress interval with 3 grace calls,
+`staleWorkerGuard` true). `<agentDir>`
 defaults to `~/.pi/agent` and honors `PI_CODING_AGENT_DIR`. The extension file
 imports only host types and Node builtins. The companion plugin is a separate
 Pi package installed by `install.sh` or `pi install npm:@tmustier/pi-agent-teams`;
@@ -854,7 +900,8 @@ yourself after planning, verify with real commands, report verified vs
 unverified, and do not create child issues just to satisfy the workflow.
 - `swarm_plan` and `swarm_review` tools are registered. `swarm_plan` requires
 `severity` (`trivial`/`small`/`medium`/`large`), `triageRationale`,
-`taskSummary`, `goal`, `steps`, and `acceptance` (optional `nonGoals`). In strict
+`taskSummary`, `goal`, `steps`, and `acceptance` (optional `nonGoals`,
+`stopCondition`, `expensiveOps`, `preBuildChecks`). In strict
 mode `read` and read-only Multica issue inspection bash (`multica issue
 get|comment list|children|runs|run-messages|timeline|list`, including
 `$MULTICA_CLI_PATH`) are allowed before planning; `edit`/`write`/`codemode` and

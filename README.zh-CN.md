@@ -109,6 +109,8 @@ flowchart TD
   按角色分配成本档位、低成本子 agent 与强评审员的权衡、
   升级触发条件以及预算上限。
 - 可选外部副作用的一般安全规则。
+- 设计冻结与昂贵操作预算、单写者与过期 worker 交接卫生、首次运行/首次启动
+  状态过渡，以及抖动复盘清单。
 - 精简示例与最终报告模板。
 
 路由：当任务跨多个文件或模块、需要并行 agent 或委派、在宣布完成前
@@ -400,6 +402,9 @@ flowchart TD
 | 依赖 | 安排单元顺序，或冻结双方同意的接口 | 依赖单元不会基于变动中的接口启动 |
 | 共享资源 | 设备、测试台、控制通道、构建缓存、数据集：同一时间恰好一个所有者；其他人只读、无访问 | 已记录单写锁 |
 | 过期任务 | 新一轮前关闭过时的待处理与进行中任务；确认领取的是新任务而非旧排队任务；如有疑问，停止并重新派生 | 仅当前任务保持活动 |
+| 昂贵操作预算 | `expensiveOps` 预算（如 `build: max 1`、`flash: max 1`）、`preBuildChecks` 离线验证清单、`stopCondition`；首次构建前设计已冻结并获计划批准；超预算需用户明确批准 | 每次批准设计最多一次昂贵周期；先离线验证后构建 |
+| 交接卫生 | 同一目录树/设备仅一个活跃写者；交接前停止/挂起旧 worker 并用 `ps` 确认无残留构建进程 | 无并行或过期 worker；无运行中构建 |
+| 首次运行/首次启动 | 默认值视为过渡性；依赖配置的行为响应后续配置变更；分别验证设置前与设置后状态 | 两种状态均有实测证据 |
 
 #### 阶段 2：委派包与监控
 
@@ -412,8 +417,8 @@ flowchart TD
 | 3 | 先读参考资料 | 确切文件、日志、规范或命令，避免子 agent 重新摸索上下文 |
 | 4 | 环境、模型与工具假设 | 运行时、版本、工具可用性、分配的模型或档位 |
 | 5 | 交付物 | 预期的确切文件位置或产物 |
-| 6 | 验证命令 | 预期结果、通过阈值，以及失败时的确切停止条件 |
-| 7 | 预算与停止规则 | 最大工具调用次数或时间盒；达到后停止调查并报告已知情况 |
+| 6 | 验证命令 | 预期结果、通过阈值，以及失败时的确切停止条件与 `stopCondition` |
+| 7 | 预算与停止规则 | 最大工具调用次数或时间盒；达到后停止调查并报告已知情况；昂贵操作列出 `expensiveOps`（如 `build: max 1`、`flash: max 1`）并先列 `preBuildChecks` 离线验证；超预算需用户批准 |
 | 8 | 最终消息上限 | 简短上限，例如 200 词以内，附文件位置及已验证/未验证区分 |
 
 派生后检查与停滞处理：
@@ -443,6 +448,9 @@ flowchart TD
 | 有界读取 | 分块检查大日志；限制循环与分配 | 分块读取或有界输出 |
 | 输出不含密钥 | 凭据、账号标识和私有位置不得出现在代码、日志、报告中 | 报告前对输出 grep 密钥 |
 | 语言 | 与用户语言一致；代码、注释和提交文档保持仓库语言 | 遵循仓库约定 |
+| 设计冻结与离线优先 | 首次构建/烧录前冻结设计并等待计划批准；先跑 `preBuildChecks`（单元测试、自检矩阵、`bash -n`、`systemd-analyze verify`）；绝不因小改重复构建或烧录；失败回到离线验证并汇报；超 `expensiveOps` 预算需用户批准；构建前检查打包耦合（版本升级、预构建依赖、全量重编触发） | 每次批准设计最多一次昂贵周期；超预算先获批准 |
+| 单写者与交接卫生 | 同一目录树/设备仅一个活跃写者；交接前停止/挂起旧 worker 并用 `ps` 确认无残留构建进程；`staleWorkerGuard` 在 strict 模式阻止存在未被本次调用点名的空闲在线 worker | 无残留构建进程或旧 worker |
+| 首次运行/首次启动 | 首次默认值视为过渡性；让依赖配置的行为响应后续配置变更；分别测试设置前和设置后状态 | 两种状态均实测并记录 |
 
 #### 阶段 4：独立评审与共识
 
@@ -489,6 +497,11 @@ flowchart TD
 | 5 | 同一方向连续两轮失败 | 更换假设或测量方式；不要在代码中盲目迭代 | 方向或指标发生改变 |
 | 6 | 回退或标记为实验性 | 记录尝试内容、测量结果及拒绝原因 | 失败尝试保留在日志或报告中 |
 | 7 | 重新打开已关闭项 | 新数据推翻先前结论时即重新打开 | 明确撤回先前结论 |
+
+抖动复盘：出现下列任一信号时停止并修复流程——同一产物在未获批准设计变更时
+被重建超过一次、版本或配置值反复翻转、构建被中途杀死、并行或过期 worker 触碰
+同一目录树或设备、行为依赖只在启动时读取的配置。先记录原因与流程修复（预算、
+设计冻结、离线检查、旧 worker 清理、响应式配置），再继续。
 
 #### 阶段 7：模型与成本路由
 
@@ -762,6 +775,28 @@ sh install.sh
 设为 `0` 可禁用，`PI_SWARM_PROGRESS_GRACE` / `progressGrace` 可调节宽限次数。
 单人/Multica 和 warn 模式只提醒、不硬阻止。
 
+`swarm_plan` 还支持可选字段 `stopCondition`、`expensiveOps`（字符串或字符串
+数组，例如 `build: max 1`、`flash: max 1`）与 `preBuildChecks`（字符串或字符串
+数组）；这些字段会显示在计划预览/详情中，并为向后兼容保持可选。交互式与单人
+模式的提示词新增以下规则：昂贵/有副作用的操作需声明预算（`expensiveOps`）与
+`preBuildChecks`，首次构建前冻结设计并等待计划批准；先做离线验证（单元测试、
+自检矩阵、`bash -n`、`systemd-analyze verify`），绝不因小改动反复重编/重烧；
+构建或验证失败时回到离线验证并汇报；超出预算需用户明确批准；构建前检查打包
+耦合（版本升级、预构建依赖、全量重编触发条件）。同一目录树/设备同时只有一个
+活跃写者；交接前停止/挂起旧 worker 并确认没有残留构建进程。首次运行/首次启动
+默认值是过渡性的：让依赖配置的行为响应之后的配置变更，并分别验证设置前与
+设置后状态。达到 `stopCondition` 或预算耗尽即停止，并报告已验证/未验证项。
+
+`staleWorkerGuard`（布尔值，默认 `true`；环境变量
+`PI_SWARM_STALE_WORKER_GUARD` 设为 `0`/`false`/`off` 禁用，设为
+`1`/`true`/`on` 启用；JSON 键 `staleWorkerGuard`；显示在 `/swarm-gate` 状态中）：
+strict 模式下，在 `teams` 的 `delegate`/`task_assign`/`member_spawn` 调用时，
+若当前会话团队存在在线、没有 `in_progress` 任务且未被本次调用点名的 worker，
+则阻止该调用，在消息中列出这些 worker 并要求先用
+`member_shutdown`/`member_kill`/`team_done` 清理；点名空闲 worker 的调用允许；
+已有 `in_progress` 任务的 worker（并行工作）允许；可通过环境变量或 JSON 文件
+禁用；warn 模式只通知、不阻止。
+
 在即将结束本轮前，扩展还会读取 `<agentDir>/teams/<sessionId>` 中的当前
 会话团队状态。如果仍有 teammate 在线，或存在 pending/in_progress 任务，
 会追加一条提醒，要求核对 `member_status` 并用 `teams({action:"team_done"})`
@@ -773,11 +808,12 @@ sh install.sh
 会话命令 >
 环境变量（`PI_SWARM_GATE_MODE`、`PI_SWARM_DEFAULT_MODEL`、
 `PI_SWARM_REANCHOR_INTERVAL`、`PI_SWARM_PRE_DELEGATE_BUDGET`、
-`PI_SWARM_PROGRESS_INTERVAL`、`PI_SWARM_PROGRESS_GRACE`）> 可选 JSON 文件
+`PI_SWARM_PROGRESS_INTERVAL`、`PI_SWARM_PROGRESS_GRACE`、
+`PI_SWARM_STALE_WORKER_GUARD`）> 可选 JSON 文件
 `<agentDir>/swarm-workflow.json`（`mode`、`defaultModel`、`reanchorInterval`、
-`preDelegateBudget`、`progressInterval`、`progressGrace`）>
+`preDelegateBudget`、`progressInterval`、`progressGrace`、`staleWorkerGuard`）>
 默认值（`strict`，无默认模型，10 次调用重新锚定间隔，委派前预算 3 次，
-进度间隔 10 次并宽限 3 次）。`<agentDir>`
+进度间隔 10 次并宽限 3 次，`staleWorkerGuard` 为 `true`）。`<agentDir>`
 默认为 `~/.pi/agent`，并遵循 `PI_CODING_AGENT_DIR`。该扩展文件只导入宿主
 类型和 Node 内置模块。配套插件是独立的 Pi 包，由 `install.sh` 或
 `pi install npm:@tmustier/pi-agent-teams` 安装；测试通过 `npm test`
@@ -796,7 +832,8 @@ sh install.sh
 报告已验证与未验证项，不要仅为满足流程而创建子 issue。
 - 注册 `swarm_plan` 与 `swarm_review` 工具。`swarm_plan` 要求 `severity`
 （`trivial`/`small`/`medium`/`large`）、`triageRationale`、`taskSummary`、
-`goal`、`steps`、`acceptance`（可选 `nonGoals`）。在 strict 模式下，规划前允许
+`goal`、`steps`、`acceptance`（可选 `nonGoals`、`stopCondition`、`expensiveOps`、
+`preBuildChecks`）。在 strict 模式下，规划前允许
 `read` 以及只读 Multica issue 查询 bash（`multica issue get|comment list|
 children|runs|run-messages|timeline|list`，含 `$MULTICA_CLI_PATH`）；
 `edit`/`write`/`codemode` 和其他 bash 会被阻止并给出 `call swarm_plan first`

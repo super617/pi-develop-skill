@@ -17,6 +17,7 @@ const ENV_KEYS = [
 	"PI_SWARM_PRE_DELEGATE_BUDGET",
 	"PI_SWARM_PROGRESS_INTERVAL",
 	"PI_SWARM_PROGRESS_GRACE",
+	"PI_SWARM_STALE_WORKER_GUARD",
 ];
 const MULTICA_ENV_KEYS = [
 	"MULTICA_TASK_ID",
@@ -1816,4 +1817,429 @@ test("(z4) progress reminder + grace + hard block interactive; reset on user tur
 		await disabled.emit("tool_execution_end", toolEnd("bash"), xctx);
 	}
 	assert.equal(await disabled.emit("context", { type: "context", messages: history }, xctx), undefined, "progressInterval=0 disables reminder");
+});
+
+async function withTeamEnv(fn) {
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const dir = mkdtempSync(join(tmpdir(), "swarm-team-guard-"));
+	process.env.PI_CODING_AGENT_DIR = dir;
+	try {
+		return await fn(dir);
+	} finally {
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+function writeTeamFixture(dir, { sessionId = "session-guard", taskListId = "list-guard", members = [], tasks = [] } = {}) {
+	const teamDir = join(dir, "teams", sessionId);
+	const tasksDir = join(teamDir, "tasks", taskListId);
+	mkdirSync(tasksDir, { recursive: true });
+	writeFileSync(join(teamDir, "config.json"), JSON.stringify({ teamId: sessionId, taskListId, members }));
+	tasks.forEach((task, index) => {
+		writeFileSync(join(tasksDir, `${task.id ?? index + 1}.json`), JSON.stringify(task));
+	});
+	return { teamDir, tasksDir };
+}
+
+function ctxWithSession(sessionId = "session-guard") {
+	const ctx = createCtx();
+	ctx.sessionManager = { getSessionId: () => sessionId };
+	return ctx;
+}
+
+test("(aa) swarm_plan optional stopCondition/expensiveOps/preBuildChecks accepted, validated and rendered", async () => {
+	const ext = makeExtension();
+	const tool = ext.registeredTools.get("swarm_plan");
+
+	const plain = await tool.execute("pl-plain", TRIAGED_PLAN);
+	assert.notEqual(plain.isError, true);
+	assert.doesNotMatch(plain.content[0].text, /Stop condition:/);
+	assert.doesNotMatch(plain.content[0].text, /Expensive ops:/);
+	assert.doesNotMatch(plain.content[0].text, /Pre-build checks:/);
+	assert.deepEqual(plain.details.expensiveOps, []);
+	assert.deepEqual(plain.details.preBuildChecks, []);
+
+	const scalar = await tool.execute("pl-scalar", {
+		...TRIAGED_PLAN,
+		stopCondition: "all tests pass or build budget exhausted",
+		expensiveOps: "build: max 1",
+		preBuildChecks: "npm test",
+	});
+	assert.notEqual(scalar.isError, true);
+	assert.match(scalar.content[0].text, /Stop condition: all tests pass or build budget exhausted/);
+	assert.match(scalar.content[0].text, /Expensive ops: build: max 1/);
+	assert.match(scalar.content[0].text, /Pre-build checks: npm test/);
+	assert.equal(scalar.details.stopCondition, "all tests pass or build budget exhausted");
+	assert.deepEqual(scalar.details.expensiveOps, ["build: max 1"]);
+	assert.deepEqual(scalar.details.preBuildChecks, ["npm test"]);
+
+	const arrays = await tool.execute("pl-arrays", {
+		...TRIAGED_PLAN,
+		stopCondition: "verified on device",
+		expensiveOps: ["build: max 1", "flash: max 1"],
+		preBuildChecks: ["npm test", "bash -n script.sh"],
+	});
+	assert.notEqual(arrays.isError, true);
+	assert.match(arrays.content[0].text, /Expensive ops: build: max 1; flash: max 1/);
+	assert.match(arrays.content[0].text, /Pre-build checks: npm test; bash -n script\.sh/);
+	assert.deepEqual(arrays.details.expensiveOps, ["build: max 1", "flash: max 1"]);
+	assert.deepEqual(arrays.details.preBuildChecks, ["npm test", "bash -n script.sh"]);
+
+	for (const [label, input, pattern] of [
+		["empty stopCondition", { ...TRIAGED_PLAN, stopCondition: "  " }, /stopCondition/i],
+		["array stopCondition", { ...TRIAGED_PLAN, stopCondition: ["done"] }, /stopCondition/i],
+		["empty expensiveOps string", { ...TRIAGED_PLAN, expensiveOps: " " }, /expensiveOps/i],
+		["empty expensiveOps array", { ...TRIAGED_PLAN, expensiveOps: [] }, /expensiveOps/i],
+		["blank expensiveOps entry", { ...TRIAGED_PLAN, expensiveOps: ["build: max 1", " "] }, /expensiveOps/i],
+		["bad expensiveOps type", { ...TRIAGED_PLAN, expensiveOps: 5 }, /expensiveOps/i],
+		["empty preBuildChecks string", { ...TRIAGED_PLAN, preBuildChecks: "" }, /preBuildChecks/i],
+		["empty preBuildChecks array", { ...TRIAGED_PLAN, preBuildChecks: [] }, /preBuildChecks/i],
+		["blank preBuildChecks entry", { ...TRIAGED_PLAN, preBuildChecks: [""] }, /preBuildChecks/i],
+	]) {
+		const result = await tool.execute(`bad-${label}`, input);
+		assert.equal(result.isError, true, `${label} rejected`);
+		assert.match(result.content[0].text, /Invalid swarm_plan/);
+		assert.match(result.content[0].text, pattern);
+	}
+});
+
+test("(ab) prompt sections cover expensive-op budget, single-writer, first-boot state and stop condition", async () => {
+	const requiredPatterns = [
+		/expensiveOps/i,
+		/preBuildChecks/i,
+		/build: max 1/,
+		/flash: max 1/,
+		/freeze the design/i,
+		/plan approval/i,
+		/offline checks/i,
+		/unit tests/i,
+		/self-test matrix/i,
+		/static checks/i,
+		/bash -n/,
+		/systemd-analyze verify/i,
+		/never rebuild\/reflash per small tweak/i,
+		/offline validation/i,
+		/explicit user approval/i,
+		/packaging couplings/i,
+		/version bumps/i,
+		/prebuilt deps/i,
+		/full-rebuild triggers/i,
+		/One active writer per tree\/device/i,
+		/kill\/suspend old workers/i,
+		/stray build processes/i,
+		/another worker or process may still be running one/i,
+		/First-run\/first-boot state/i,
+		/transitional/i,
+		/timezone\/locale\/account\/region/i,
+		/watcher\/trigger/i,
+		/before-setup and after-setup/i,
+		/Boot-only logic/i,
+		/stopCondition/,
+		/stop and report verified\/unverified instead of looping/i,
+	];
+	const interactive = makeExtension();
+	const event = promptEvent("user");
+	await interactive.emit("before_agent_start", event, createCtx());
+	const interactiveSection = event.systemPromptOptions.sections.swarm_workflow;
+	assert.ok(interactiveSection.split("\n").length <= 25, "interactive prompt section stays compact");
+	assert.match(interactiveSection, /^13\. /m);
+	assert.match(interactiveSection, /^16\. /m);
+	for (const pattern of requiredPatterns) assert.match(interactiveSection, pattern);
+
+	await withEnv({ MULTICA_TASK_ID: "task-1" }, async () => {
+		const solo = makeExtension({ tools: SOLO_TOOLS });
+		const soloEvent = promptEvent("user");
+		await solo.emit("before_agent_start", soloEvent, createCtx());
+		const soloSection = soloEvent.systemPromptOptions.sections.swarm_workflow;
+		assert.ok(soloSection.split("\n").length <= 25, "solo prompt section stays compact");
+		assert.match(soloSection, /^7\. /m);
+		assert.match(soloSection, /^10\. /m);
+		for (const pattern of requiredPatterns) assert.match(soloSection, pattern);
+	});
+});
+
+test("(ac) stale idle online worker blocks new spawn/delegate naming the worker until shutdown", async () => {
+	await withTeamEnv(async (dir) => {
+		const members = [
+			{ name: "team-lead", role: "lead", status: "online" },
+			{ name: "stale-worker", role: "worker", status: "online" },
+		];
+		writeTeamFixture(dir, {
+			sessionId: "session-guard",
+			taskListId: "list-guard",
+			members,
+			tasks: [{ id: "1", status: "completed", assignee: "stale-worker" }],
+		});
+		const ext = makeExtension();
+		const ctx = ctxWithSession();
+
+		const blockedSpawn = await ext.emit(
+			"tool_call",
+			{ toolName: "teams", toolCallId: "sg-spawn", input: { action: "member_spawn", name: "new-worker", planRequired: true } },
+			ctx,
+		);
+		assert.equal(blockedSpawn?.block, true);
+		assert.match(blockedSpawn.reason, /stale-worker/);
+		assert.match(blockedSpawn.reason, /member_shutdown/);
+		assert.match(blockedSpawn.reason, /member_kill/);
+		assert.match(blockedSpawn.reason, /team_done/);
+		assert.match(blockedSpawn.reason, /PI_SWARM_STALE_WORKER_GUARD=0/);
+		assert.match(blockedSpawn.reason, /\/swarm-gate/);
+
+		await ext.registeredTools.get("swarm_plan").execute("sg-plan", TRIAGED_PLAN);
+		await ext.emit("before_agent_start", promptEvent("user"), ctx);
+		const blockedDelegate = await ext.emit(
+			"tool_call",
+			{ toolName: "teams", toolCallId: "sg-del", input: { action: "delegate", tasks: [{ text: "x", assignee: "new-worker" }] } },
+			ctx,
+		);
+		assert.equal(blockedDelegate?.block, true);
+		assert.match(blockedDelegate.reason, /stale-worker/);
+		const blockedAssign = await ext.emit(
+			"tool_call",
+			{ toolName: "teams", toolCallId: "sg-assign", input: { action: "task_assign", taskId: "1", assignee: "new-worker" } },
+			ctx,
+		);
+		assert.equal(blockedAssign?.block, true);
+		assert.match(blockedAssign.reason, /stale-worker/);
+
+		writeTeamFixture(dir, {
+			sessionId: "session-guard",
+			taskListId: "list-guard",
+			members: [members[0], { ...members[1], status: "offline" }],
+			tasks: [{ id: "1", status: "completed", assignee: "stale-worker" }],
+		});
+		assert.equal(
+			await ext.emit(
+				"tool_call",
+				{ toolName: "teams", toolCallId: "sg-spawn-ok", input: { action: "member_spawn", name: "new-worker", planRequired: true } },
+				ctx,
+			),
+			undefined,
+			"offline worker no longer blocks",
+		);
+
+		writeTeamFixture(dir, {
+			sessionId: "session-guard",
+			taskListId: "list-guard",
+			members,
+			tasks: [{ id: "1", status: "completed", assignee: "stale-worker" }],
+		});
+		const throwingCtx = createCtx();
+		throwingCtx.sessionManager = {
+			getSessionId() {
+				throw new Error("session unavailable");
+			},
+		};
+		assert.equal(
+			await ext.emit(
+				"tool_call",
+				{ toolName: "teams", toolCallId: "sg-spawn-throw", input: { action: "member_spawn", name: "new-worker-2", planRequired: true } },
+				throwingCtx,
+			),
+			undefined,
+			"unreadable session state allows the call",
+		);
+	});
+});
+
+test("(ad) stale guard allows targeting an idle online worker and parallel work with busy workers", async () => {
+	await withTeamEnv(async (dir) => {
+		writeTeamFixture(dir, {
+			sessionId: "session-idle",
+			taskListId: "list-idle",
+			members: [
+				{ name: "team-lead", role: "lead", status: "online" },
+				{ name: "idle-w", role: "worker", status: "online" },
+			],
+			tasks: [{ id: "1", status: "completed", assignee: "idle-w" }],
+		});
+		const idleExt = makeExtension();
+		const idleCtx = ctxWithSession("session-idle");
+		assert.equal(
+			await idleExt.emit(
+				"tool_call",
+				{ toolName: "teams", toolCallId: "idle-spawn", input: { action: "member_spawn", name: "idle-w", planRequired: true } },
+				idleCtx,
+			),
+			undefined,
+			"targeted idle worker is not stale",
+		);
+		await idleExt.emit(
+			"tool_execution_end",
+			toolEnd("teams", { toolCallId: "idle-spawn", result: memberSpawnResult({ name: "idle-w" }) }),
+			idleCtx,
+		);
+		await idleExt.registeredTools.get("swarm_plan").execute("idle-plan", TRIAGED_PLAN);
+		await idleExt.emit("before_agent_start", promptEvent("user"), idleCtx);
+		assert.equal(
+			await idleExt.emit(
+				"tool_call",
+				{ toolName: "teams", toolCallId: "idle-del", input: delegateInput(["idle-w"]) },
+				idleCtx,
+			),
+			undefined,
+			"delegate targeting the idle worker is allowed",
+		);
+		await idleExt.emit(
+			"tool_execution_end",
+			toolEnd("teams", { toolCallId: "idle-del", result: delegateResult({ assignee: "idle-w" }) }),
+			idleCtx,
+		);
+		assert.equal(
+			await idleExt.emit(
+				"tool_call",
+				{ toolName: "teams", toolCallId: "idle-assign", input: { action: "task_assign", taskId: "2", assignee: "idle-w" } },
+				idleCtx,
+			),
+			undefined,
+			"task_assign targeting the idle worker is allowed",
+		);
+
+		const { tasksDir } = writeTeamFixture(dir, {
+			sessionId: "session-busy",
+			taskListId: "list-busy",
+			members: [
+				{ name: "team-lead", role: "lead", status: "online" },
+				{ name: "busy-a", role: "worker", status: "online" },
+				{ name: "busy-o", role: "worker", status: "online" },
+				{ name: "busy-t", role: "worker", status: "online" },
+			],
+			tasks: [
+				{ id: "1", status: "in_progress", assignee: "busy-a" },
+				{ id: "2", status: "in_progress", owner: "busy-o" },
+				{ id: "3", status: "in_progress", assignedTo: "busy-t" },
+				{ id: "4", status: "pending", assignee: "busy-a" },
+			],
+		});
+		writeFileSync(join(tasksDir, "broken.json"), "{not json");
+		const busyExt = makeExtension();
+		const busyCtx = ctxWithSession("session-busy");
+		assert.equal(
+			await busyExt.emit(
+				"tool_call",
+				{ toolName: "teams", toolCallId: "busy-spawn", input: { action: "member_spawn", name: "other-w", planRequired: true } },
+				busyCtx,
+			),
+			undefined,
+			"workers with in_progress tasks are not stale",
+		);
+		await busyExt.emit(
+			"tool_execution_end",
+			toolEnd("teams", { toolCallId: "busy-spawn", result: memberSpawnResult({ name: "other-w" }) }),
+			busyCtx,
+		);
+		await busyExt.registeredTools.get("swarm_plan").execute("busy-plan", TRIAGED_PLAN);
+		await busyExt.emit("before_agent_start", promptEvent("user"), busyCtx);
+		assert.equal(
+			await busyExt.emit(
+				"tool_call",
+				{ toolName: "teams", toolCallId: "busy-del", input: delegateInput(["other-w"]) },
+				busyCtx,
+			),
+			undefined,
+			"new delegate alongside busy workers is allowed",
+		);
+	});
+});
+
+test("(ae) stale guard config: env/file disable, precedence and status exposure", async () => {
+	await withTeamEnv(async (dir) => {
+		writeTeamFixture(dir, {
+			sessionId: "session-guard",
+			taskListId: "list-guard",
+			members: [
+				{ name: "team-lead", role: "lead", status: "online" },
+				{ name: "stale-worker", role: "worker", status: "online" },
+			],
+			tasks: [],
+		});
+		for (const [label, options] of [
+			["env 0", { env: { PI_SWARM_STALE_WORKER_GUARD: "0" } }],
+			["env false", { env: { PI_SWARM_STALE_WORKER_GUARD: "false" } }],
+			["env off", { env: { PI_SWARM_STALE_WORKER_GUARD: "off" } }],
+			["file false", { config: { staleWorkerGuard: false } }],
+		]) {
+			const ext = makeExtension(options);
+			const ctx = ctxWithSession();
+			assert.equal(
+				await ext.emit(
+					"tool_call",
+					{ toolName: "teams", toolCallId: `disable-${label}`, input: { action: "member_spawn", name: "new-worker", planRequired: true } },
+					ctx,
+				),
+				undefined,
+				`${label} disables stale guard`,
+			);
+		}
+
+		const defaultExt = makeExtension();
+		const defaultStatus = createCtx();
+		await defaultExt.commands.get("swarm-gate").handler("", defaultStatus);
+		assert.match(defaultStatus.notifications.at(-1).message, /staleWorkerGuard=true/);
+
+		const fileOff = makeExtension({ config: { staleWorkerGuard: false } });
+		const fileOffStatus = createCtx();
+		await fileOff.commands.get("swarm-gate").handler("", fileOffStatus);
+		assert.match(fileOffStatus.notifications.at(-1).message, /staleWorkerGuard=false/);
+
+		const envOn = makeExtension({ config: { staleWorkerGuard: false }, env: { PI_SWARM_STALE_WORKER_GUARD: "on" } });
+		const envOnStatus = createCtx();
+		await envOn.commands.get("swarm-gate").handler("", envOnStatus);
+		assert.match(envOnStatus.notifications.at(-1).message, /staleWorkerGuard=true/);
+
+		const envInvalid = makeExtension({ config: { staleWorkerGuard: false }, env: { PI_SWARM_STALE_WORKER_GUARD: "maybe" } });
+		const envInvalidStatus = createCtx();
+		await envInvalid.commands.get("swarm-gate").handler("", envInvalidStatus);
+		assert.match(envInvalidStatus.notifications.at(-1).message, /staleWorkerGuard=false/);
+
+		const envOff = makeExtension({ config: { staleWorkerGuard: true }, env: { PI_SWARM_STALE_WORKER_GUARD: "OFF" } });
+		const envOffStatus = createCtx();
+		await envOff.commands.get("swarm-gate").handler("", envOffStatus);
+		assert.match(envOffStatus.notifications.at(-1).message, /staleWorkerGuard=false/);
+	});
+});
+
+test("(af) stale guard warn mode notifies but allows the action", async () => {
+	await withTeamEnv(async (dir) => {
+		writeTeamFixture(dir, {
+			sessionId: "session-guard",
+			taskListId: "list-guard",
+			members: [
+				{ name: "team-lead", role: "lead", status: "online" },
+				{ name: "stale-worker", role: "worker", status: "online" },
+			],
+			tasks: [],
+		});
+		const ext = makeExtension({ env: { PI_SWARM_GATE_MODE: "warn" } });
+		const ctx = ctxWithSession();
+		const result = await ext.emit(
+			"tool_call",
+			{ toolName: "teams", toolCallId: "warn-spawn", input: { action: "member_spawn", name: "new-worker" } },
+			ctx,
+		);
+		assert.equal(result, undefined, "warn mode does not block");
+		assert.ok(ctx.notifications.length >= 1, "warn mode notifies");
+		const notice = ctx.notifications.at(-1);
+		assert.equal(notice.level, "warning");
+		assert.match(notice.message, /stale-worker/);
+		assert.match(notice.message, /member_shutdown/);
+		assert.match(notice.message, /member_kill/);
+		assert.match(notice.message, /\/swarm-gate/);
+		assert.match(notice.message, /PI_SWARM_STALE_WORKER_GUARD=0/);
+
+		const disabled = makeExtension({ env: { PI_SWARM_GATE_MODE: "warn" }, config: { staleWorkerGuard: false } });
+		const quietCtx = ctxWithSession();
+		assert.equal(
+			await disabled.emit(
+				"tool_call",
+				{ toolName: "teams", toolCallId: "warn-off", input: { action: "member_spawn", name: "new-worker" } },
+				quietCtx,
+			),
+			undefined,
+		);
+		assert.equal(quietCtx.notifications.length, 0, "disabled warn guard stays quiet");
+	});
 });
