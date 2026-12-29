@@ -15,12 +15,13 @@ const MODES: GateMode[] = ["strict", "warn", "off"];
 const DEFAULT_MODE: GateMode = "strict";
 const DEFAULT_REANCHOR_INTERVAL = 10;
 const GATE_TOOLS = new Set(["edit", "write"]);
+const PRE_DELEGATE_BLOCK_TOOLS = new Set(["edit", "write", "bash", "codemode"]);
 const DELEGATE_ACTIONS = new Set(["delegate", "task_assign"]);
 const REANCHOR_TEXT =
 	"Swarm workflow re-anchor: stop doing implementation yourself. Re-evaluate the remaining work against the user request, " +
 	"update the plan/split and plan/contract baseline and task list, delegate the next unit to a sub-agent via the `teams` tool, " +
 	"and keep the lead role for review, consensus, functional/stress tests, and verification. " +
-	"In strict mode edit/write are blocked at all times; delegate instead, or ask the user before using /swarm-gate warn|off.";
+	"In strict mode edit/write and pre-delegation bash/codemode are blocked; delegate instead, or ask the user before using /swarm-gate warn|off.";
 
 function parseInterval(value: unknown): number | undefined {
 	const num = typeof value === "string" ? Number(value.trim()) : typeof value === "number" ? value : NaN;
@@ -79,8 +80,9 @@ function buildPromptSection(defaultModel?: string): string {
 		"These rules apply to every task, including pure Q&A.",
 		"1. Evaluate and decompose requirements; write a plan/contract before editing: goal/non-goals, owned/forbidden files, acceptance checks, budget.",
 		"   Pure Q&A still evaluates before answering; only trivial answers skip a team.",
-		"2. Delegate implementation to sub-agents through the `teams` tool; the lead must not write worker-owned implementation code itself.",
-		"   In strict mode lead `edit`/`write` stays blocked at all times, even after delegation; `bash`, `codemode` and external writes are not covered (workflow guard, not a sandbox or security boundary). Use /swarm-gate warn|off only if the user explicitly asks the lead to edit directly.",
+		"2. Iron rule: independent tasks (e.g. debugging, verification, install checks) MUST be parallel-delegated to separate sub-agents;",
+		"   the lead MUST NOT execute them itself — only read-only planning/contract work and post-delivery diff review/acceptance verification.",
+		"   In strict mode lead `edit`/`write` stays blocked at all times, even after delegation; `bash`/`codemode` are blocked before delegation and external writes are not covered (workflow guard, not a sandbox or security boundary). Use /swarm-gate warn|off only if the user explicitly asks to override.",
 		"3. Lead and implementing sub-agent discuss disagreements with static analysis (source/diff/type checks, no speculation) and reach consensus before implementing changes.",
 		"   Mark unresolved items OPEN or BLOCKED; never resolve by rank.",
 		"4. " + modelLine,
@@ -96,7 +98,7 @@ function buildPromptSection(defaultModel?: string): string {
 		"   Any regression blocks acceptance; revert cleanly on failure.",
 		"9. The lead verifies evidence and reruns key checks; commit only after consensus and all gates pass (only when authorized or part of the task).",
 		"   Report verified vs unverified items and the models used; never claim unmeasured results.",
-		"10. If the `teams` tool is absent from the available tools, tell the user delegation is unavailable instead of silently implementing alone.",
+		"10. If the `teams` tool is absent from the available tools, tell the user delegation is unavailable instead of doing the work yourself.",
 	].join("\n");
 }
 
@@ -278,17 +280,33 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 			}
 			return undefined;
 		}
-		if (!GATE_TOOLS.has(toolName)) return undefined;
+		if (!PRE_DELEGATE_BLOCK_TOOLS.has(toolName)) return undefined;
 
 		const coverage =
 			"bash/codemode and external writes are not covered by this gate; it is a workflow guard, not a sandbox or security boundary.";
 		if (mode === "strict") {
 			const missingTeams = !teamsAvailable();
-			const reason = missingTeams
-				? `Swarm gate (strict): delegation is unavailable (the \`teams\` tool is not registered or active). Tell the user instead of editing directly. Lead edit/write is blocked at all times, even after delegation; ${coverage} Use /swarm-gate warn|off only if the user explicitly asks the lead to edit directly.`
-				: `Swarm gate (strict): lead edit/write is blocked at all times, even after delegation. Lead must not implement; delegate the change to a sub-agent via the \`teams\` tool, then review the diff and verify. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks the lead to edit directly.`;
-			return { block: true, reason };
+			if (missingTeams) {
+				return {
+					block: true,
+					reason: `Swarm gate (strict): delegation is unavailable (the \`teams\` tool is not registered or active). Tell the user instead of doing work yourself. Lead edit/write is blocked at all times, even after delegation; ${coverage} Use /swarm-gate warn|off only if the user explicitly asks to override.`,
+				};
+			}
+			if (GATE_TOOLS.has(toolName)) {
+				return {
+					block: true,
+					reason: `Swarm gate (strict): lead edit/write is blocked at all times, even after delegation. Lead must not implement; delegate the change to a sub-agent via the \`teams\` tool, then review the diff and verify. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks the lead to edit directly.`,
+				};
+			}
+			if (!delegated) {
+				return {
+					block: true,
+					reason: `Swarm gate (strict): lead must first evaluate/split and delegate substantive work (including investigations, tests and verification tasks) via \`teams\` operator action delegate/task_assign; lead may only read files to write the contract/plan, then delegate. After a successful delegation bash is allowed for verification; edit/write remain blocked at all times. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks to override.`,
+				};
+			}
+			return undefined;
 		}
+		if (!GATE_TOOLS.has(toolName)) return undefined;
 
 		if (mode === "warn" && !warnNotified) {
 			warnNotified = true;

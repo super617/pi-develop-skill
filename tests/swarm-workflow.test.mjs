@@ -170,7 +170,11 @@ test("(a) prompt section injected in strict and absent in off", async () => {
 	assert.match(section, /verified vs unverified/i);
 	assert.match(section, /team_done/);
 	assert.match(section, /Never leave workers online/i);
+	assert.match(section, /Iron rule: independent tasks.*MUST be parallel-delegated to separate sub-agents/i);
+	assert.match(section, /lead MUST NOT execute them itself/i);
+	assert.match(section, /only read-only planning\/contract work and post-delivery diff review\/acceptance verification/i);
 	assert.match(section, /blocked.*at all times/i);
+	assert.match(section, /bash.*codemode.*blocked before delegation/i);
 	assert.match(section, /bash.*codemode.*external writes are not covered/i);
 	assert.match(section, /not a sandbox or security boundary/i);
 	assert.match(section, /\/swarm-gate warn\|off only if the user explicitly asks/i);
@@ -287,6 +291,30 @@ test("(b) strict blocks lead edit/write at all times, including after successful
 
 	await ext.emit("before_agent_start", promptEvent("user"), ctx);
 	assert.equal((await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx))?.block, true);
+});
+
+test("(b2) strict blocks bash/codemode before delegation; after delegate bash runs while edit/write stay blocked", async () => {
+	const ext = makeExtension();
+	const ctx = createCtx();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	for (const toolName of ["bash", "codemode"]) {
+		const blocked = await ext.emit("tool_call", { toolName, input: { command: "npm test" } }, ctx);
+		assert.equal(blocked?.block, true, `${toolName} blocked before delegation`);
+		assert.match(blocked.reason, /evaluate\/split and delegate substantive work/i);
+		assert.match(blocked.reason, /investigations, tests and verification tasks/i);
+		assert.match(blocked.reason, /delegate\/task_assign/);
+		assert.match(blocked.reason, /may only read files to write the contract\/plan/i);
+		assert.match(blocked.reason, /\/swarm-gate warn\|off only if the user explicitly asks/i);
+	}
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "t1", input: { action: "delegate" } }, ctx);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "t1", result: delegateResult() }), ctx);
+	assert.equal(await ext.emit("tool_call", { toolName: "bash", toolCallId: "b1", input: { command: "npm test" } }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("bash", { toolCallId: "b1", args: { command: "npm test" } }), ctx);
+	assert.equal(await ext.emit("tool_call", { toolName: "codemode", input: {} }, ctx), undefined);
+	assert.equal((await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx))?.block, true);
+	assert.equal((await ext.emit("tool_call", { toolName: "write", input: { path: "b.ts" } }, ctx))?.block, true);
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	assert.equal((await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx))?.block, true, "new user turn resets delegation");
 });
 
 test("(c) settle reminder fires once without bash, suppressed by successful bash after edit", async () => {
@@ -568,6 +596,8 @@ test("(i) warn/off behavior and legitimate tool ordering", async () => {
 	const warn = makeExtension({ env: { PI_SWARM_GATE_MODE: "warn" }, config: { reanchorInterval: 1 } });
 	const warnCtx = createCtx();
 	const history = transcriptWithToolResult();
+	assert.equal(await warn.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, warnCtx), undefined);
+	assert.equal(await warn.emit("tool_call", { toolName: "codemode", input: {} }, warnCtx), undefined);
 	assert.equal(await warn.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, warnCtx), undefined);
 	assert.equal(await warn.emit("tool_call", { toolName: "write", input: { path: "b.ts" } }, warnCtx), undefined);
 	assert.equal(warnCtx.notifications.length, 1);
@@ -579,6 +609,8 @@ test("(i) warn/off behavior and legitimate tool ordering", async () => {
 	const off = makeExtension({ env: { PI_SWARM_GATE_MODE: "off" }, config: { reanchorInterval: 1 } });
 	const offCtx = createCtx();
 	await off.emit("before_agent_start", promptEvent("user"), offCtx);
+	assert.equal(await off.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, offCtx), undefined);
+	assert.equal(await off.emit("tool_call", { toolName: "codemode", input: {} }, offCtx), undefined);
 	assert.equal(await off.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, offCtx), undefined);
 	await off.emit("tool_execution_end", toolEnd("read"), offCtx);
 	assert.equal(await off.emit("context", { type: "context", messages: history }, offCtx), undefined);

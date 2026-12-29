@@ -494,10 +494,13 @@ What the workflow does not guarantee:
 
 - Passing review and tests cannot prove absence of all defects; they reduce risk
   in proportion to coverage.
-- The gate extension is not a sandbox. It can only intercept the tool calls it
-  registers (for example `edit`/`write`); `bash`, codemode, scripts and other
-  tools can still modify files, so workflow rules are policy, not mechanical
-  enforcement.
+- The gate extension is not a sandbox. In strict mode it blocks the lead's
+  `edit`/`write` at all times and blocks `bash`/`codemode` before the current
+  user turn has a successful delegation, forcing read-only planning/contract and
+  delegation first. It only intercepts the tool calls it registers; after a
+  successful delegation `bash` is allowed for verification, and external writes,
+  scripts and other tools are not covered, so workflow rules are policy, not
+  mechanical enforcement.
 - Consensus and gate rules are workflow instructions, not mechanically proven
   compliance; the lead must still review evidence and rerun checks.
 - Stress testing is independent only when suitable and actually run; when it
@@ -663,8 +666,13 @@ skill auto-triggering. It is a tool-call gate and reminder, not a sandbox or a
 mechanical proof of compliance.
 
 - `strict` (default): blocks the lead's `edit`/`write` tool calls throughout the
-  task, not just before delegation; `bash`, codemode and other tools are not
-  intercepted and can still write files, so the lead must follow the policy.
+  task, not just before delegation. It also blocks `bash` and `codemode` until
+  the current user turn records a successful `delegate`/`task_assign` via
+  `teams`, so the lead must first evaluate/split and delegate substantive work
+  (including investigations/tests/verification) after read-only planning. After
+  a successful delegation `bash` is allowed for verification while `edit`/`write`
+  stay blocked. It is still not a sandbox: after delegation `bash` can write
+  files and external writes are not covered, so the lead must follow the policy.
   It also emits an advisory reminder when edits are not followed by a
   successful `bash` check, and a teardown reminder at task end if teammates
   remain online or tasks are unfinished.

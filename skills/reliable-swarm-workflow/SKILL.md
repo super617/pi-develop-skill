@@ -69,11 +69,17 @@ This package also bundles an always-on Pi extension,
 `extensions/swarm-workflow.ts`, so the core workflow rules are injected into the
 system prompt without relying on skill auto-triggering. It is a tool-call gate
 and reminder, not a filesystem sandbox: only the tool calls it intercepts (such
-as `edit`/`write`) can be gated, while `bash`, codemode, scripts and other tools
-can still modify files. In `strict` mode (the default) it blocks the lead's
-`edit`/`write` calls throughout the task, not just before delegation, emits an
-advisory reminder if edits are not followed by a successful `bash` check, and
-resets gate state per user turn. After a configurable number of non-`teams`
+as `edit`/`write`/`bash`/`codemode`) can be gated, while other tools, scripts
+and external writes are not covered. In `strict` mode (the default) it blocks
+the lead's `edit`/`write` calls throughout the task, not just before delegation,
+and blocks `bash`/`codemode` until the current user turn has a successful
+`delegate`/`task_assign` via `teams`, so the lead must plan read-only and
+delegate substantive work (including investigations/tests/verification) first.
+After a successful delegation `bash` is allowed for verification while
+`edit`/`write` stay blocked; `bash` can still write files and external writes
+are not covered, so workflow rules remain policy. It emits an advisory reminder
+if edits are not followed by a successful `bash` check, and resets gate state
+per user turn. After a configurable number of non-`teams`
 tool calls (default 10), it queues an advisory re-anchor reminder to
 re-evaluate remaining work, update the plan/task list, and delegate the next
 step instead of editing as lead. Before settling, it reads the current team
@@ -457,9 +463,12 @@ Models used: <role -> provider/model/version, cost/budget when known>
 - Passing review and tests cannot prove the absence of all defects; they reduce
   risk in proportion to coverage.
 - The gate extension is not a sandbox: it intercepts only the tool calls it
-  registers (such as `edit`/`write`), while `bash`, codemode, scripts and other
-  tools can still write files. Consensus, testing and gate compliance are
-  workflow instructions, not mechanically enforced proof.
+  registers. In strict mode it blocks `edit`/`write` at all times and blocks
+  `bash`/`codemode` before a successful delegation in the current user turn;
+  after delegation `bash` is allowed for verification but can still write
+  files, and external writes, scripts and other tools are not covered.
+  Consensus, testing and gate compliance are workflow instructions, not
+  mechanically enforced proof.
 - Stress testing is independent only when suitable and actually run; if it is
   unsuitable or omitted, report "not tested" and do not invent results.
 - Any check not explicitly run is marked unverified; do not infer it from a
