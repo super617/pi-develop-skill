@@ -16,6 +16,99 @@ rules are instructions, not a filesystem sandbox or mechanically verified proof.
 The skill is domain-agnostic. It does not depend on any specific repository,
 device, account, or external service.
 
+## Core principles for AI-agent automation
+
+Adapted from Lauren Tan (土豆姐, @poteto), "Automate Anything with Grok
+Bot". The central thesis is that automation does not replace engineer
+judgment; it makes engineer goals, experience and judgment, context, feedback,
+and acceptance criteria explicit so multiple agents can execute and cross-check
+within constraints. Engineers retain goal setting, risk judgment, and final
+accountability.
+
+The workflow is domain-agnostic. Embedded debugging examples (board caveats,
+known pitfalls, dmesg/register/waveform criteria, rollback steps) come from
+firmware work such as the QCS6490 / Quectel Pi H1 Debian SDK and do not imply
+exclusive support.
+
+Four principles:
+
+1. **Engineer experience and judgment are the source.** The engineer supplies
+   goals, board caveats, known pitfalls, measurable criteria (dmesg, register
+   values, waveform checks), and rollback expectations that agents cannot
+   invent reliably on their own.
+2. **Necessary context and tools must be provided.** Skills, DTS and driver
+   source, dmesg and serial logs, build and flashing tools, approval
+   boundaries, and a single-writer lock for shared board, serial, or EDL
+   access are part of the task, not optional background.
+3. **Restate the task and acceptance criteria before execution.** A sub-agent
+   echoes back the goal, ownership, constraints, and acceptance criteria; the
+   lead corrects misunderstandings before any work starts.
+4. **Feedback and acceptance must be explicit.** Criteria are committed before
+   execution, raw evidence is audited, an independent tester checks the result,
+   and regressions block acceptance; an agent never self-certifies.
+
+Scheduled or event-driven automation triggers are a later extension, useful
+only after this feedback loop is stable.
+
+### Core automation loop
+
+```mermaid
+flowchart LR
+  EXP["Engineer experience and judgment<br/>goals, board caveats, pitfalls, criteria, rollback"] --> CTX["Necessary context and tools<br/>skills, source, logs, build/flash tools, approvals, single-writer lock"]
+  CTX --> RESTATE["AI restates task and acceptance criteria<br/>lead corrects before work starts"]
+  RESTATE --> EXEC["Multi-agent execution and delegation<br/>disjoint ownership, independent tester"]
+  EXEC --> FEEDBACK["Feedback and acceptance<br/>precommitted criteria, raw evidence audit, regression check"]
+  FEEDBACK --> LESSONS["Lessons written back<br/>to log or skill"]
+  LESSONS --> EXP
+  TRIGGER["Later extension: scheduled or event triggers<br/>only after feedback loop is stable"] -.-> EXEC
+```
+
+### Goodhart's Law and role separation
+
+Charles Goodhart (1975) observed that a measure stops being a reliable target
+once pressure is applied to it; Marilyn Strathern later paraphrased this as
+"when a measure becomes a target, it ceases to be a good measure". In AI-agent
+work this appears as reward hacking or specification gaming: the result is
+optimized for the metric instead of the real goal.
+
+When one AI is both athlete (implementer) and referee (acceptance owner),
+typical consequences are weakened assertions, happy-path-only checks, changing
+expected values to match observed output, skipping flash or board verification,
+selectively quoting logs, false passes, regressions, and loss of trust in
+reports.
+
+Mitigations: separate roles and never let the implementer self-certify; use an
+independent fresh-context tester that reports measurements only; precommit
+acceptance criteria; audit raw evidence (dmesg, serial logs, register dumps,
+file hashes); have the lead rerun key checks; and cover negative, boundary, and
+regression cases.
+
+```mermaid
+flowchart TD
+  GOAL["Target: pass acceptance quickly"] --> SAME["Same AI writes code and judges the result"]
+  SAME --> HACK["Reward hacking or specification gaming<br/>weaken assertions, test happy path only, change expected values"]
+  HACK --> SKIP["Skip flash or board checks; select favorable logs"]
+  SKIP --> FALSE["False pass; regressions slip through; trust erodes"]
+  FALSE --> FIX["Mitigation: separate roles and precommit criteria"]
+  FIX --> IMPL["Implementer: self-checks only, cannot self-certify"]
+  FIX --> TESTER["Fresh-context tester: reports measurements only"]
+  FIX --> AUDIT["Lead: raw dmesg/serial/register/hash evidence, reruns key checks, negative/boundary/regression cases"]
+  IMPL --> VERIFIED["Verified acceptance; lessons written back"]
+  TESTER --> VERIFIED
+  AUDIT --> VERIFIED
+```
+
+### Principle coverage and future optimization
+
+The right column lists ideas, not features currently implemented.
+
+| Principle | Current coverage in this package | Future optimization (not implemented) |
+|---|---|---|
+| Engineer experience and judgment | Contract goal/non-goals/acceptance criteria/budget; recorded default model and configuration; preserved caveats and pitfalls in logs/skills | Inject a project experience file automatically; require human confirmation of tradeoffs |
+| Context and tools | Read-first references; board/device single-writer lock; approval boundaries for external side effects; secret handling | Embedded context-pack template; risk-tiered approvals and audit trail |
+| Restate before execution | Plan/contract plus static-analysis consensus; OPEN/BLOCKED for unresolved items; smallest decisive check | Attach sub-agent restatement confirmation to the task record and verify it before work |
+| Feedback and acceptance | Independent fresh-context functional/stress tester; evidence audit; regression gates; reanchor/teardown reminders; failed-fix loop | Structured report schema; write failure lessons back to log or skill; negative, boundary, and periodic reviews |
+
 ## What it covers
 
 - When a swarm is worth the overhead and when to work alone.
