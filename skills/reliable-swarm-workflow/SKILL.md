@@ -76,7 +76,10 @@ advisory reminder if edits are not followed by a successful `bash` check, and
 resets gate state per user turn. After a configurable number of non-`teams`
 tool calls (default 10), it queues an advisory re-anchor reminder to
 re-evaluate remaining work, update the plan/task list, and delegate the next
-step instead of editing as lead. Modes are `strict`, `warn`, or `off` via
+step instead of editing as lead. Before settling, it reads the current team
+state and reminds the lead to close online teammates and unfinished tasks with
+`teams` action `team_done` (use `all:true` only to force past in-progress
+tasks). Modes are `strict`, `warn`, or `off` via
 `/swarm-gate <mode>`, environment (`PI_SWARM_GATE_MODE`,
 `PI_SWARM_DEFAULT_MODEL`), or `<agentDir>/swarm-workflow.json`; the re-anchor
 interval is configured with `PI_SWARM_REANCHOR_INTERVAL` or `reanchorInterval`.
@@ -130,9 +133,14 @@ disjoint write ownership.
 6. **Single-writer rule for shared resources.** A physical device, shared test
    rig, control channel, build cache or shared dataset has exactly one owner at
    a time. Everyone else gets "read-only, no access".
-7. **Stale-task hygiene.** Before a new round, close obsolete pending or
-   in-progress tasks and confirm the worker picked up the *new* task, not an
-   older queued one. If in doubt, stop and respawn.
+7. **Stale-task hygiene and teardown.** Before a new round, close obsolete
+   pending or in-progress tasks and confirm the worker picked up the *new*
+   task, not an older queued one. If in doubt, stop and respawn. When the task
+   is finished, verify tasks with `member_status`, complete remaining tasks as
+   appropriate, and close the team with `teams` action `team_done` (use
+   `all:true` only to force past in-progress tasks). Never leave teammates
+   online. Use `/team cleanup` only when removing the team directory or
+   worktrees; it is not a substitute for `team_done`.
 
 ## Contract and lead responsibilities
 

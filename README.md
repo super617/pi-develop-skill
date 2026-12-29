@@ -666,7 +666,8 @@ mechanical proof of compliance.
   task, not just before delegation; `bash`, codemode and other tools are not
   intercepted and can still write files, so the lead must follow the policy.
   It also emits an advisory reminder when edits are not followed by a
-  successful `bash` check.
+  successful `bash` check, and a teardown reminder at task end if teammates
+  remain online or tasks are unfinished.
 - `warn`: never blocks, still tracks delegation/edit state and emits the
   reminder.
 - `off`: disables the prompt section and all gate behavior.
@@ -676,6 +677,13 @@ extension queues an advisory re-anchor reminder to re-evaluate remaining work
 against the user request, update the plan/task list, and delegate the next step
 instead of editing as lead. Set the interval with `PI_SWARM_REANCHOR_INTERVAL`
 or `reanchorInterval` in `<agentDir>/swarm-workflow.json`.
+
+Before settling, the extension also reads the current session's team state
+from `<agentDir>/teams/<sessionId>`. If any teammate is still online or any
+task is pending/in-progress, it appends one reminder to verify `member_status`
+and close the team with `teams({action:"team_done"})` (use `all:true` only to
+force past in-progress tasks), so the lead does not finish with live
+sub-agents. `/team cleanup` is only for removing the team directory/worktrees.
 
 Change the session mode with `/swarm-gate` (status) or
 `/swarm-gate strict|warn|off`. Configuration precedence is session command >

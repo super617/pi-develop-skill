@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -87,8 +87,9 @@ function buildPromptSection(defaultModel?: string): string {
 		"5. Every delegation packet must contain:",
 		"   goal and non-goals; owned files and forbidden files/actions; read-first references; deliverable paths;",
 		"   verification commands and stop condition; tool-call budget; and a final-message limit.",
-		"6. Stale-task hygiene: close completed or obsolete tasks (including `team_done` when finished).",
-		"   Verify with `member_status` that each worker's active task id matches the task you assigned; otherwise stop and reassign or respawn.",
+		"6. Stale-task hygiene and teardown: close completed/obsolete tasks; verify worker active task ids with `member_status`.",
+		"   Before the final answer, if any teammate is online, call `teams` action `team_done` (use all:true only to force past in-progress tasks).",
+		"   Never leave workers online; use `/team cleanup` only when removing the team directory or worktrees; it does not replace `team_done`.",
 		"7. After implementation, a SEPARATE sub-agent (fresh context, not the implementer) runs objective functional tests AND stress tests.",
 		"   It makes no code edits and reports ONLY measured results/evidence: commands, raw outputs, pass/fail, and limits.",
 		"8. Strictly preserve existing functionality: run existing/regression tests and previously working cases.",
@@ -174,6 +175,38 @@ function hasUnresolvedToolCalls(messages: any[]): boolean {
 	return batchIds.some((id) => !resolved.has(id));
 }
 
+interface TeamState {
+	onlineWorkers: number;
+	pending: number;
+	inProgress: number;
+}
+
+function readTeamState(sessionId: string | undefined): TeamState {
+	const empty = { onlineWorkers: 0, pending: 0, inProgress: 0 };
+	if (!sessionId) return empty;
+	const teamDir = join(agentDir(), "teams", sessionId);
+	try {
+		const config = JSON.parse(readFileSync(join(teamDir, "config.json"), "utf8"));
+		const members = Array.isArray(config?.members) ? config.members : [];
+		const onlineWorkers = members.filter((m: any) => m?.role === "worker" && m?.status === "online").length;
+		const taskListId = typeof config?.taskListId === "string" && config.taskListId ? config.taskListId : sessionId;
+		let pending = 0;
+		let inProgress = 0;
+		const tasksDir = join(teamDir, "tasks", taskListId);
+		for (const name of readdirSync(tasksDir)) {
+			if (!name.endsWith(".json")) continue;
+			try {
+				const task = JSON.parse(readFileSync(join(tasksDir, name), "utf8"));
+				if (task?.status === "pending") pending += 1;
+				else if (task?.status === "in_progress") inProgress += 1;
+			} catch {}
+		}
+		return { onlineWorkers, pending, inProgress };
+	} catch {
+		return empty;
+	}
+}
+
 export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 	const config = loadConfig();
 	const defaultModel = config.defaultModel;
@@ -184,6 +217,7 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 	let edited = false;
 	let editedSinceVerify = false;
 	let reminded = false;
+	let teardownReminded = false;
 	let warnNotified = false;
 	let nonTeamCalls = 0;
 	let reanchorPending = false;
@@ -212,6 +246,7 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 		edited = false;
 		editedSinceVerify = false;
 		reminded = false;
+		teardownReminded = false;
 		warnNotified = false;
 		nonTeamCalls = 0;
 		reanchorPending = false;
@@ -335,26 +370,43 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 		};
 	});
 
-	pi.on("agent_before_settle", (event: any, _ctx: any) => {
+	pi.on("agent_before_settle", (event: any, ctx: any) => {
 		const mode = effectiveMode();
 		if (mode === "off") return undefined;
-		if (!edited || !editedSinceVerify || reminded) return undefined;
-		reminded = true;
-		const content =
-			"Swarm gate reminder: an edit/write happened this turn and no bash verification ran after the last edit. " +
-			"Review the full diff, have a separate sub-agent run functional and stress tests, check regression tests, " +
-			"and report what was verified vs what remains unverified before finishing.";
+		const additions: any[] = [];
+		if (edited && editedSinceVerify && !reminded) {
+			reminded = true;
+			additions.push({
+				type: "custom_message",
+				customType: "swarm-workflow-gate",
+				content:
+					"Swarm gate reminder: an edit/write happened this turn and no bash verification ran after the last edit. " +
+					"Review the full diff, have a separate sub-agent run functional and stress tests, check regression tests, " +
+					"and report what was verified vs what remains unverified before finishing.",
+				display: false,
+			});
+		}
+		if (!teardownReminded && teamsAvailable()) {
+			const state = readTeamState(ctx?.sessionManager?.getSessionId?.());
+			if (state.onlineWorkers > 0 || state.pending > 0 || state.inProgress > 0) {
+				teardownReminded = true;
+				additions.push({
+					type: "custom_message",
+					customType: "swarm-workflow-teardown",
+					content:
+						`Swarm teardown reminder: the team still has ${state.onlineWorkers} online teammate(s), ` +
+						`${state.inProgress} in-progress and ${state.pending} pending task(s). Before finishing, ` +
+						`check member_status, mark remaining tasks complete as appropriate, and close the team with ` +
+						`teams({action:"team_done"}) (use all:true only to force past in-progress tasks). ` +
+						"Never leave teammates online; use /team cleanup only when removing the team directory or worktrees.",
+					display: false,
+				});
+			}
+		}
+		if (additions.length === 0) return undefined;
 		const entries = Array.isArray(event?.entries) ? event.entries : [];
 		return {
-			entries: [
-				...entries,
-				{
-					type: "custom_message",
-					customType: "swarm-workflow-gate",
-					content,
-					display: false,
-				},
-			],
+			entries: [...entries, ...additions],
 			continue: true,
 		};
 	});
@@ -388,6 +440,7 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 				edited = false;
 				editedSinceVerify = false;
 				reminded = false;
+				teardownReminded = false;
 				nonTeamCalls = 0;
 				reanchorPending = false;
 				pendingTeamsCalls.clear();

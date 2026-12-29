@@ -638,7 +638,8 @@ sh install.sh
 - `strict`（默认）：在整个任务期间阻止主 agent 的 `edit`/`write` 工具调用，
   而不仅是委派前；`bash`、codemode 及其他工具不受拦截，仍可写文件，
   所以主 agent 必须遵守策略。若编辑后未跟随成功的 `bash` 检查，
-  它还会发出提示性提醒。
+  它还会发出提示性提醒；任务结束时若仍有 teammate 在线或任务未完成，也会
+  发出关闭团队的提醒。
 - `warn`：从不阻止，仍跟踪委派/编辑状态并发出提醒。
 - `off`：禁用提示段及所有门禁行为。
 
@@ -647,6 +648,12 @@ sh install.sh
 并委派下一步实现，而不是以主 agent 身份直接编辑。可通过
 `PI_SWARM_REANCHOR_INTERVAL` 或 `<agentDir>/swarm-workflow.json` 中的
 `reanchorInterval` 设置间隔。
+
+在即将结束本轮前，扩展还会读取 `<agentDir>/teams/<sessionId>` 中的当前
+会话团队状态。如果仍有 teammate 在线，或存在 pending/in_progress 任务，
+会追加一条提醒，要求核对 `member_status` 并用 `teams({action:"team_done"})`
+关闭团队（仅需强行越过 in-progress 任务时使用 `all:true`），避免主 agent
+在子 agent 仍存活时结束；`/team cleanup` 只用于删除团队目录或 worktree。
 
 使用 `/swarm-gate`（查看状态）或
 `/swarm-gate strict|warn|off` 更改会话模式。配置优先级从高到低为：

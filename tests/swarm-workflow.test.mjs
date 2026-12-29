@@ -168,6 +168,8 @@ test("(a) prompt section injected in strict and absent in off", async () => {
 	assert.match(section, /models used/i);
 	assert.match(section, /member_status/);
 	assert.match(section, /verified vs unverified/i);
+	assert.match(section, /team_done/);
+	assert.match(section, /Never leave workers online/i);
 	assert.match(section, /blocked.*at all times/i);
 	assert.match(section, /bash.*codemode.*external writes are not covered/i);
 	assert.match(section, /not a sandbox or security boundary/i);
@@ -856,4 +858,74 @@ test("(e) package.json declares extension, skill, and packs tests", () => {
 	const packed = Array.isArray(parsed) ? parsed[0] : parsed;
 	const paths = (packed?.files ?? []).map((entry) => entry.path);
 	assert.ok(paths.includes("tests/swarm-workflow.test.mjs"), "npm pack must include tests");
+});
+
+test("(o) settle reminder closes online teammates and unfinished tasks", async () => {
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const dir = mkdtempSync(join(tmpdir(), "swarm-team-state-"));
+	process.env.PI_CODING_AGENT_DIR = dir;
+	try {
+		const sessionId = "session-x";
+		const taskListId = "list-x";
+		const teamDir = join(dir, "teams", sessionId);
+		const tasksDir = join(teamDir, "tasks", taskListId);
+		mkdirSync(tasksDir, { recursive: true });
+		const writeConfig = (online) =>
+			writeFileSync(
+				join(teamDir, "config.json"),
+				JSON.stringify({
+					teamId: sessionId,
+					taskListId,
+					members: [
+						{ name: "team-lead", role: "lead", status: "online" },
+						{ name: "worker", role: "worker", status: online ? "online" : "offline" },
+					],
+				}),
+			);
+		const writeTask = (status) =>
+			writeFileSync(join(tasksDir, "1.json"), JSON.stringify({ id: "1", status }));
+		const ctx = createCtx();
+		ctx.sessionManager = { getSessionId: () => sessionId };
+
+		const ext = makeExtension({ config: { mode: "warn" } });
+		await ext.emit("before_agent_start", promptEvent("user"), ctx);
+		writeConfig(true);
+		writeTask("completed");
+		const first = await ext.emit("agent_before_settle", settleEvent(), ctx);
+		assert.equal(first?.continue, true);
+		const teardown = first.entries.find((entry) => entry.customType === "swarm-workflow-teardown");
+		assert.ok(teardown, "online worker must trigger teardown reminder");
+		assert.match(teardown.content, /1 online teammate\(s\)/);
+		assert.match(teardown.content, /team_done/);
+		assert.equal(await ext.emit("agent_before_settle", settleEvent(), ctx), undefined, "teardown reminds once per turn");
+
+		await ext.emit("before_agent_start", promptEvent("user"), ctx);
+		assert.ok((await ext.emit("agent_before_settle", settleEvent(), ctx))?.entries.some((entry) => entry.customType === "swarm-workflow-teardown"), "new user turn resets reminder");
+
+		writeConfig(false);
+		writeTask("completed");
+		await ext.emit("before_agent_start", promptEvent("user"), ctx);
+		assert.equal(await ext.emit("agent_before_settle", settleEvent(), ctx), undefined, "offline workers with completed tasks need no teardown reminder");
+
+		writeTask("pending");
+		await ext.emit("before_agent_start", promptEvent("user"), ctx);
+		const pending = await ext.emit("agent_before_settle", settleEvent(), ctx);
+		assert.match(pending?.entries.find((entry) => entry.customType === "swarm-workflow-teardown")?.content ?? "", /1 pending task/);
+
+		writeConfig(true);
+		writeTask("completed");
+		await ext.emit("before_agent_start", promptEvent("user"), ctx);
+		await ext.emit("tool_call", { toolName: "edit", toolCallId: "e1", input: { path: "a.ts" } }, ctx);
+		await ext.emit("tool_execution_end", toolEnd("edit", { toolCallId: "e1" }), ctx);
+		const combined = await ext.emit("agent_before_settle", settleEvent(), ctx);
+		assert.equal(combined?.entries.filter((entry) => entry.type === "custom_message").length, 2, "combines edit and teardown reminders");
+
+		const off = makeExtension({ config: { mode: "off" } });
+		await off.emit("before_agent_start", promptEvent("user"), ctx);
+		assert.equal(await off.emit("agent_before_settle", settleEvent(), ctx), undefined, "off mode suppresses teardown reminder");
+	} finally {
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
