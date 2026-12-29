@@ -1,15 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, realpathSync } from "node:fs";
+import { tmpdir, homedir } from "node:os";
 import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { execFileSync } from "node:child_process";
 import swarmWorkflowExtension from "../extensions/swarm-workflow.ts";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
-const ENV_KEYS = ["PI_CODING_AGENT_DIR", "PI_SWARM_GATE_MODE", "PI_SWARM_DEFAULT_MODEL"];
+const ENV_KEYS = [
+	"PI_CODING_AGENT_DIR",
+	"PI_SWARM_GATE_MODE",
+	"PI_SWARM_DEFAULT_MODEL",
+	"PI_SWARM_REANCHOR_INTERVAL",
+	"PI_SWARM_REANCHOR_EVERY",
+];
 
-function createFakePi(toolNames = ["read", "bash", "edit", "write", "teams"]) {
+function createFakePi(toolNames = ["read", "bash", "edit", "write", "teams"], activeToolNames = toolNames) {
 	const handlers = new Map();
 	const commands = new Map();
 	const pi = {
@@ -23,6 +30,9 @@ function createFakePi(toolNames = ["read", "bash", "edit", "write", "teams"]) {
 		},
 		getAllTools() {
 			return toolNames.map((name) => ({ name }));
+		},
+		getActiveTools() {
+			return [...activeToolNames];
 		},
 	};
 	return {
@@ -54,7 +64,7 @@ function createCtx() {
 	};
 }
 
-function makeExtension({ env = {}, config = undefined, tools } = {}) {
+function makeExtension({ env = {}, config = undefined, tools, activeTools } = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "swarm-gate-test-"));
 	if (config !== undefined) {
 		mkdirSync(dir, { recursive: true });
@@ -67,7 +77,7 @@ function makeExtension({ env = {}, config = undefined, tools } = {}) {
 		if (value === undefined) delete process.env[key];
 		else process.env[key] = value;
 	}
-	const fake = createFakePi(tools);
+	const fake = createFakePi(tools, activeTools);
 	try {
 		swarmWorkflowExtension(fake.pi);
 	} finally {
@@ -91,6 +101,45 @@ function promptEvent(messageType = "user") {
 
 function settleEvent() {
 	return { type: "agent_before_settle", entries: [], continue: false };
+}
+
+function findPiPackageRoot() {
+	const starts = [];
+	try {
+		const bin = execFileSync(process.platform === "win32" ? "where" : "which", ["pi"], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+		})
+			.trim()
+			.split(/\r?\n/)[0];
+		if (bin) starts.push(dirname(realpathSync(bin)));
+	} catch {
+		// Fall through to conventional install locations.
+	}
+	const home = homedir();
+	starts.push(
+		join(home, ".local/lib/node_modules/@earendil-works/pi-coding-agent"),
+		join(home, ".npm-global/lib/node_modules/@earendil-works/pi-coding-agent"),
+		"/usr/local/lib/node_modules/@earendil-works/pi-coding-agent",
+	);
+	for (const start of starts) {
+		let dir = start;
+		for (let i = 0; i < 8; i += 1) {
+			const pkgPath = join(dir, "package.json");
+			if (existsSync(pkgPath)) {
+				try {
+					const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+					if (pkg.name === "@earendil-works/pi-coding-agent") return dir;
+				} catch {
+					// Ignore malformed package.json and keep searching.
+				}
+			}
+			const parent = dirname(dir);
+			if (parent === dir) break;
+			dir = parent;
+		}
+	}
+	return undefined;
 }
 
 test("(a) prompt section injected in strict and absent in off", async () => {
@@ -119,6 +168,10 @@ test("(a) prompt section injected in strict and absent in off", async () => {
 	assert.match(section, /models used/i);
 	assert.match(section, /member_status/);
 	assert.match(section, /verified vs unverified/i);
+	assert.match(section, /blocked.*at all times/i);
+	assert.match(section, /bash.*codemode.*external writes are not covered/i);
+	assert.match(section, /not a sandbox or security boundary/i);
+	assert.match(section, /\/swarm-gate warn\|off only if the user explicitly asks/i);
 	assert.ok(section.split("\n").length <= 25, "prompt section must stay compact");
 
 	const off = makeExtension({ env: { PI_SWARM_GATE_MODE: "off" } });
@@ -149,41 +202,99 @@ test("config precedence: env over file, and file defaultModel used", async () =>
 	assert.match(status2.notifications.at(-1).message, /defaultModel=local\/env-model/);
 });
 
-test("(b) edit blocked before delegation, allowed after teams delegate, reset on next user prompt", async () => {
+function toolEnd(toolName, extra = {}) {
+	return { toolName, isError: false, args: {}, result: { content: [{ type: "text", text: "ok" }] }, ...extra };
+}
+
+function delegateResult({ taskId = "task-1", assignee = "worker", text = "Delegated 1 task(s):\n- #task-1 → worker: fix failed test" } = {}) {
+	return {
+		content: [{ type: "text", text }],
+		details: {
+			action: "delegate",
+			teamId: "team-1",
+			taskListId: "team-1",
+			spawned: [assignee],
+			assignments: [{ taskId, assignee, subject: "fix failed test" }],
+			warnings: [],
+		},
+	};
+}
+
+function taskAssignResult({ taskId = "task-1", assignee = "worker" } = {}) {
+	return {
+		content: [{ type: "text", text: `Assigned task #${taskId} to ${assignee}` }],
+		details: { action: "task_assign", teamId: "team-1", taskListId: "team-1", taskId, assignee },
+	};
+}
+
+function transcriptWithToolResult() {
+	return [
+		{ role: "user", content: "do work", timestamp: 1 },
+		{
+			role: "assistant",
+			content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "a" } }],
+			timestamp: 2,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "c1",
+			toolName: "read",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 3,
+		},
+	];
+}
+
+test("(b) strict blocks lead edit/write at all times, including after successful delegation", async () => {
 	const ext = makeExtension();
 	const ctx = createCtx();
 	await ext.emit("before_agent_start", promptEvent("user"), ctx);
 
 	const blockedEdit = await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx);
 	assert.equal(blockedEdit?.block, true);
-	assert.match(blockedEdit.reason, /teams/);
+	assert.match(blockedEdit.reason, /at all times/i);
+	assert.match(blockedEdit.reason, /lead must not implement/i);
+	assert.match(blockedEdit.reason, /delegate the change to a sub-agent/i);
+	assert.match(blockedEdit.reason, /review the diff and verify/i);
+	assert.match(blockedEdit.reason, /\/swarm-gate warn\|off only if the user explicitly asks/i);
+	assert.match(blockedEdit.reason, /bash.*codemode.*external writes are not covered/i);
+	assert.match(blockedEdit.reason, /not a sandbox or security boundary/i);
 	const blockedWrite = await ext.emit("tool_call", { toolName: "write", input: { path: "b.ts" } }, ctx);
 	assert.equal(blockedWrite?.block, true);
 
-	const nonDelegate = await ext.emit("tool_call", { toolName: "teams", input: { action: "member_status" } }, ctx);
+	const nonDelegate = await ext.emit("tool_call", { toolName: "teams", toolCallId: "m1", input: { action: "member_status" } }, ctx);
 	assert.equal(nonDelegate, undefined);
+	await ext.emit(
+		"tool_execution_end",
+		toolEnd("teams", { toolCallId: "m1", result: { content: [{ type: "text", text: "ok" }] } }),
+		ctx,
+	);
 	assert.equal((await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx))?.block, true);
 
-	await ext.emit("tool_call", { toolName: "teams", input: { action: "delegate" } }, ctx);
-	const allowed = await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx);
-	assert.equal(allowed, undefined);
-	const allowedWrite = await ext.emit("tool_call", { toolName: "write", input: { path: "b.ts" } }, ctx);
-	assert.equal(allowedWrite, undefined);
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "t1", input: { action: "delegate" } }, ctx);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "t1", result: delegateResult() }), ctx);
+	const stillBlockedEdit = await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx);
+	assert.equal(stillBlockedEdit?.block, true);
+	assert.match(stillBlockedEdit.reason, /at all times/i);
+	assert.equal((await ext.emit("tool_call", { toolName: "write", input: { path: "b.ts" } }, ctx))?.block, true);
+
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "t2", input: { action: "task_assign" } }, ctx);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "t2", result: taskAssignResult() }), ctx);
+	assert.equal((await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx))?.block, true);
 
 	await ext.emit("before_agent_start", promptEvent("user"), ctx);
-	const blockedAgain = await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx);
-	assert.equal(blockedAgain?.block, true);
-
-	await ext.emit("tool_call", { toolName: "teams", input: { action: "task_assign" } }, ctx);
-	assert.equal((await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx))?.block, undefined);
+	assert.equal((await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx))?.block, true);
 });
 
 test("(c) settle reminder fires once without bash, suppressed by successful bash after edit", async () => {
-	const ext1 = makeExtension();
+	const warnEnv = { PI_SWARM_GATE_MODE: "warn" };
+	const ext1 = makeExtension({ env: warnEnv });
 	const ctx1 = createCtx();
 	await ext1.emit("before_agent_start", promptEvent("user"), ctx1);
 	await ext1.emit("tool_call", { toolName: "teams", input: { action: "delegate" } }, ctx1);
-	await ext1.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx1);
+	await ext1.emit("tool_call", { toolName: "edit", toolCallId: "e1", input: { path: "a.ts" } }, ctx1);
+	await ext1.emit("tool_execution_end", toolEnd("edit", { toolCallId: "e1" }), ctx1);
 
 	const reminder = await ext1.emit("agent_before_settle", settleEvent(), ctx1);
 	assert.equal(reminder?.continue, true);
@@ -192,27 +303,87 @@ test("(c) settle reminder fires once without bash, suppressed by successful bash
 	assert.equal(reminder.entries[0].customType, "swarm-workflow-gate");
 	assert.equal(reminder.entries[0].display, false);
 	assert.match(reminder.entries[0].content, /full diff/i);
+	assert.match(reminder.entries[0].content, /separate sub-agent.*functional and stress tests/i);
+	assert.match(reminder.entries[0].content, /regression tests/i);
 	assert.match(reminder.entries[0].content, /verified vs what remains unverified/i);
 	const second = await ext1.emit("agent_before_settle", settleEvent(), ctx1);
 	assert.equal(second, undefined);
 
-	const ext2 = makeExtension();
+	const ext2 = makeExtension({ env: warnEnv });
 	const ctx2 = createCtx();
 	await ext2.emit("before_agent_start", promptEvent("user"), ctx2);
 	await ext2.emit("tool_call", { toolName: "teams", input: { action: "delegate" } }, ctx2);
-	await ext2.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx2);
-	await ext2.emit("tool_result", { toolName: "bash", isError: false, input: { command: "npm test" } }, ctx2);
+	await ext2.emit("tool_call", { toolName: "edit", toolCallId: "e1", input: { path: "a.ts" } }, ctx2);
+	await ext2.emit("tool_execution_end", toolEnd("edit", { toolCallId: "e1" }), ctx2);
+	await ext2.emit("tool_execution_end", toolEnd("bash", { toolCallId: "b1", args: { command: "npm test" } }), ctx2);
 	const suppressed = await ext2.emit("agent_before_settle", settleEvent(), ctx2);
 	assert.equal(suppressed, undefined);
 
-	const ext3 = makeExtension();
+	const ext3 = makeExtension({ env: warnEnv });
 	const ctx3 = createCtx();
 	await ext3.emit("before_agent_start", promptEvent("user"), ctx3);
 	await ext3.emit("tool_call", { toolName: "teams", input: { action: "delegate" } }, ctx3);
-	await ext3.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx3);
-	await ext3.emit("tool_result", { toolName: "bash", isError: true, input: { command: "false" } }, ctx3);
+	await ext3.emit("tool_call", { toolName: "edit", toolCallId: "e1", input: { path: "a.ts" } }, ctx3);
+	await ext3.emit("tool_execution_end", toolEnd("edit", { toolCallId: "e1" }), ctx3);
+	await ext3.emit("tool_execution_end", toolEnd("bash", { toolCallId: "b1", isError: true, args: { command: "false" } }), ctx3);
 	const afterFailedBash = await ext3.emit("agent_before_settle", settleEvent(), ctx3);
 	assert.equal(afterFailedBash?.continue, true);
+});
+
+test("(c2) parallel edit/bash ordering, failed edit, denied edit and off reset", async () => {
+	const warnEnv = { PI_SWARM_GATE_MODE: "warn" };
+	// Bash ends before parallel edit completes: must not count as post-edit verification.
+	const bashFirst = makeExtension({ env: warnEnv });
+	const ctx1 = createCtx();
+	await bashFirst.emit("before_agent_start", promptEvent("user"), ctx1);
+	await bashFirst.emit("tool_call", { toolName: "edit", toolCallId: "e1", input: { path: "a.ts" } }, ctx1);
+	await bashFirst.emit("tool_call", { toolName: "bash", toolCallId: "b1", input: { command: "npm test" } }, ctx1);
+	await bashFirst.emit("tool_result", { toolName: "bash", toolCallId: "b1", isError: false }, ctx1);
+	await bashFirst.emit("tool_execution_end", toolEnd("bash", { toolCallId: "b1" }), ctx1);
+	await bashFirst.emit("tool_execution_end", toolEnd("edit", { toolCallId: "e1" }), ctx1);
+	assert.equal((await bashFirst.emit("agent_before_settle", settleEvent(), ctx1))?.continue, true);
+
+	// Edit completes first, bash ends after: verification succeeds.
+	const editFirst = makeExtension({ env: warnEnv });
+	const ctx2 = createCtx();
+	await editFirst.emit("before_agent_start", promptEvent("user"), ctx2);
+	await editFirst.emit("tool_call", { toolName: "edit", toolCallId: "e1", input: { path: "a.ts" } }, ctx2);
+	await editFirst.emit("tool_call", { toolName: "bash", toolCallId: "b1", input: { command: "npm test" } }, ctx2);
+	await editFirst.emit("tool_execution_end", toolEnd("edit", { toolCallId: "e1" }), ctx2);
+	await editFirst.emit("tool_execution_end", toolEnd("bash", { toolCallId: "b1" }), ctx2);
+	assert.equal(await editFirst.emit("agent_before_settle", settleEvent(), ctx2), undefined);
+
+	// Failed edit does not clear or satisfy verification; prior warning remains.
+	const failed = makeExtension({ env: warnEnv });
+	const ctx3 = createCtx();
+	await failed.emit("before_agent_start", promptEvent("user"), ctx3);
+	await failed.emit("tool_call", { toolName: "edit", toolCallId: "e1", input: { path: "a.ts" } }, ctx3);
+	await failed.emit("tool_execution_end", toolEnd("edit", { toolCallId: "e1" }), ctx3);
+	await failed.emit("tool_call", { toolName: "edit", toolCallId: "e2", input: { path: "a.ts" } }, ctx3);
+	await failed.emit("tool_call", { toolName: "bash", toolCallId: "b1", input: { command: "npm test" } }, ctx3);
+	await failed.emit("tool_execution_end", toolEnd("bash", { toolCallId: "b1" }), ctx3);
+	await failed.emit("tool_execution_end", toolEnd("edit", { toolCallId: "e2", isError: true }), ctx3);
+	assert.equal((await failed.emit("agent_before_settle", settleEvent(), ctx3))?.continue, true);
+
+	// Denied edit in strict mode never becomes a pending verification target.
+	const denied = makeExtension();
+	const ctx4 = createCtx();
+	await denied.emit("before_agent_start", promptEvent("user"), ctx4);
+	assert.equal((await denied.emit("tool_call", { toolName: "edit", toolCallId: "d1", input: { path: "a.ts" } }, ctx4))?.block, true);
+	await denied.emit("tool_execution_end", toolEnd("edit", { toolCallId: "d1" }), ctx4);
+	assert.equal(await denied.emit("agent_before_settle", settleEvent(), ctx4), undefined);
+
+	// Switching to off clears stale pending edits and warnings.
+	const off = makeExtension({ env: warnEnv });
+	const ctx5 = createCtx();
+	await off.emit("before_agent_start", promptEvent("user"), ctx5);
+	await off.emit("tool_call", { toolName: "edit", toolCallId: "e1", input: { path: "a.ts" } }, ctx5);
+	await off.commands.get("swarm-gate").handler("off", ctx5);
+	await off.commands.get("swarm-gate").handler("warn", ctx5);
+	assert.equal(await off.emit("agent_before_settle", settleEvent(), ctx5), undefined);
+	const statusCtx = createCtx();
+	await off.commands.get("swarm-gate").handler("", statusCtx);
+	assert.match(statusCtx.notifications.at(-1).message, /edited=false/);
 });
 
 test("(d) /swarm-gate off disables gate and prints status", async () => {
@@ -241,7 +412,8 @@ test("(d) /swarm-gate off disables gate and prints status", async () => {
 	assert.match(ctx.notifications.at(-1).message, /warn/);
 
 	await ext.emit("before_agent_start", promptEvent("user"), ctx);
-	await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx);
+	await ext.emit("tool_call", { toolName: "edit", toolCallId: "e1", input: { path: "a.ts" } }, ctx);
+	await ext.emit("tool_execution_end", toolEnd("edit", { toolCallId: "e1" }), ctx);
 	const reminder = await ext.emit("agent_before_settle", settleEvent(), ctx);
 	assert.equal(reminder?.continue, true);
 
@@ -249,14 +421,439 @@ test("(d) /swarm-gate off disables gate and prints status", async () => {
 	assert.match(ctx.notifications.at(-1).message, /Usage: \/swarm-gate/);
 });
 
-test("(e) package.json declares extension and skill", () => {
+test("(f) periodic transient re-anchor reminder repeats and preserves the transcript", async () => {
+	const ext = makeExtension({ config: { reanchorInterval: 3 } });
+	const ctx = createCtx();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	const history = transcriptWithToolResult();
+
+	for (let i = 0; i < 2; i += 1) {
+		await ext.emit("tool_call", { toolName: "read", input: { path: "a" } }, ctx);
+		await ext.emit("tool_execution_end", toolEnd("read"), ctx);
+	}
+	assert.equal(await ext.emit("context", { type: "context", messages: history }, ctx), undefined);
+
+	await ext.emit("tool_execution_end", toolEnd("read"), ctx);
+	const first = await ext.emit("context", { type: "context", messages: history }, ctx);
+	assert.equal(first.messages.length, history.length + 1);
+	assert.deepEqual(first.messages.slice(0, history.length), history, "complete conversation must be preserved");
+	const reminder = first.messages.at(-1);
+	assert.equal(reminder.role, "user");
+	assert.ok(Array.isArray(reminder.content));
+	assert.equal(reminder.content[0].type, "text");
+	assert.equal(typeof reminder.timestamp, "number");
+	assert.match(reminder.content[0].text, /stop doing implementation yourself/i);
+	assert.match(reminder.content[0].text, /re-evaluate.*remaining work/i);
+	assert.match(reminder.content[0].text, /plan\/contract/i);
+	assert.match(reminder.content[0].text, /plan\/split/i);
+	assert.match(reminder.content[0].text, /delegate/i);
+	assert.match(reminder.content[0].text, /review.*functional\/stress tests/i);
+	assert.match(reminder.content[0].text, /\/swarm-gate warn\|off/i);
+	assert.equal(await ext.emit("context", { type: "context", messages: history }, ctx), undefined, "reminder is transient once");
+	const statusCtx = createCtx();
+	await ext.commands.get("swarm-gate").handler("", statusCtx);
+	assert.match(statusCtx.notifications.at(-1).message, /nonTeamCalls=0/, "counter resets after injection");
+
+	for (let i = 0; i < 3; i += 1) {
+		await ext.emit("tool_execution_end", toolEnd("bash"), ctx);
+	}
+	const second = await ext.emit("context", { type: "context", messages: history }, ctx);
+	const secondReminder = second?.messages.at(-1);
+	assert.equal(secondReminder?.role, "user", "periodic reminder repeats");
+	assert.match(secondReminder.content[0].text, /Swarm workflow re-anchor/);
+});
+
+test("(g) counter resets only on successful delegate; failed/absent/inactive teams do not reset", async () => {
+	const ext = makeExtension({ config: { reanchorInterval: 3 } });
+	const ctx = createCtx();
+	const history = transcriptWithToolResult();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+
+	for (let i = 0; i < 2; i += 1) await ext.emit("tool_execution_end", toolEnd("read"), ctx);
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "d1", input: { action: "delegate" } }, ctx);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "d1", isError: true }), ctx);
+	assert.equal(await ext.emit("context", { type: "context", messages: history }, ctx), undefined, "failed delegate call does not reset");
+	await ext.emit("tool_execution_end", toolEnd("read"), ctx);
+	assert.ok((await ext.emit("context", { type: "context", messages: history }, ctx))?.messages.at(-1));
+
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	for (let i = 0; i < 2; i += 1) await ext.emit("tool_execution_end", toolEnd("read"), ctx);
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "d2", input: { action: "delegate" } }, ctx);
+	await ext.emit(
+		"tool_execution_end",
+		toolEnd("teams", { toolCallId: "d2", result: { content: [{ type: "text", text: "Failed to spawn worker" }] } }),
+		ctx,
+	);
+	assert.equal(await ext.emit("context", { type: "context", messages: history }, ctx), undefined, "tool-reported failure does not reset");
+	await ext.emit("tool_execution_end", toolEnd("read"), ctx);
+	assert.ok((await ext.emit("context", { type: "context", messages: history }, ctx))?.messages.at(-1));
+
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	for (let i = 0; i < 2; i += 1) await ext.emit("tool_execution_end", toolEnd("read"), ctx);
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "d3", input: { action: "delegate" } }, ctx);
+	await ext.emit(
+		"tool_execution_end",
+		toolEnd("teams", { toolCallId: "d3", result: { content: [{ type: "text", text: "No active team" }] } }),
+		ctx,
+	);
+	await ext.emit("tool_execution_end", toolEnd("read"), ctx);
+	assert.ok((await ext.emit("context", { type: "context", messages: history }, ctx))?.messages.at(-1), "inactive team does not reset");
+
+	// A non-delegate teams call must not reset the counter even when event.args is absent.
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	for (let i = 0; i < 2; i += 1) await ext.emit("tool_execution_end", toolEnd("read"), ctx);
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "m2", input: { action: "member_status" } }, ctx);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "m2" }), ctx);
+	await ext.emit("tool_execution_end", toolEnd("read"), ctx);
+	assert.ok((await ext.emit("context", { type: "context", messages: history }, ctx))?.messages.at(-1), "member_status does not reset");
+
+	const absent = makeExtension({ config: { reanchorInterval: 3 }, tools: ["read", "bash", "edit", "write"] });
+	const ctxAbsent = createCtx();
+	await absent.emit("before_agent_start", promptEvent("user"), ctxAbsent);
+	for (let i = 0; i < 2; i += 1) await absent.emit("tool_execution_end", toolEnd("read"), ctxAbsent);
+	await absent.emit("tool_call", { toolName: "teams", toolCallId: "a1", input: { action: "delegate" } }, ctxAbsent);
+	await absent.emit("tool_execution_end", toolEnd("teams", { toolCallId: "a1" }), ctxAbsent);
+	await absent.emit("tool_execution_end", toolEnd("read"), ctxAbsent);
+	assert.ok((await absent.emit("context", { type: "context", messages: history }, ctxAbsent))?.messages.at(-1), "absent teams tool does not reset");
+
+	const okExt = makeExtension({ config: { reanchorInterval: 3 } });
+	const okCtx = createCtx();
+	await okExt.emit("before_agent_start", promptEvent("user"), okCtx);
+	for (let i = 0; i < 2; i += 1) await okExt.emit("tool_execution_end", toolEnd("read"), okCtx);
+	await okExt.emit("tool_call", { toolName: "teams", toolCallId: "ok1", input: { action: "delegate" } }, okCtx);
+	assert.equal(await okExt.emit("context", { type: "context", messages: history }, okCtx), undefined);
+	await okExt.emit(
+		"tool_execution_end",
+		toolEnd("teams", { toolCallId: "ok1", result: delegateResult({ text: "Delegated 1 task(s):\n- #task-1 → worker: task text mentions failed" }) }),
+		okCtx,
+	);
+	for (let i = 0; i < 2; i += 1) await okExt.emit("tool_execution_end", toolEnd("read"), okCtx);
+	assert.equal(await okExt.emit("context", { type: "context", messages: history }, okCtx), undefined, "successful delegate reset the counter");
+	await okExt.emit("tool_execution_end", toolEnd("read"), okCtx);
+	assert.ok((await okExt.emit("context", { type: "context", messages: history }, okCtx))?.messages.at(-1));
+});
+
+test("(h) multi-tool concurrency and preflight do not create false state", async () => {
+	const ext = makeExtension({ config: { reanchorInterval: 2 } });
+	const ctx = createCtx();
+	const history = transcriptWithToolResult();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+
+	// Parallel siblings are preflighted before any result; a delegate call alone must not reset/mark success.
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "p1", input: { action: "delegate" } }, ctx);
+	await ext.emit("tool_call", { toolName: "read", input: { path: "a" } }, ctx);
+	await ext.emit("tool_execution_end", toolEnd("read"), ctx);
+	assert.equal(await ext.emit("context", { type: "context", messages: history }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("read"), ctx);
+	assert.ok((await ext.emit("context", { type: "context", messages: history }, ctx))?.messages.at(-1), "two finalized non-team calls trigger one reminder");
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "p1", result: delegateResult() }), ctx);
+	const statusCtx = createCtx();
+	await ext.commands.get("swarm-gate").handler("", statusCtx);
+	assert.match(statusCtx.notifications.at(-1).message, /delegated=true/);
+	assert.match(statusCtx.notifications.at(-1).message, /nonTeamCalls=0/);
+	assert.equal(await ext.emit("context", { type: "context", messages: history }, ctx), undefined);
+
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await ext.emit("tool_execution_end", toolEnd("read"), ctx);
+	await ext.emit("tool_execution_end", toolEnd("read"), ctx);
+	assert.ok(await ext.emit("context", { type: "context", messages: history }, ctx));
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "p2", input: { action: "delegate" } }, ctx);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "p2", result: delegateResult() }), ctx);
+	assert.equal(await ext.emit("context", { type: "context", messages: history }, ctx), undefined);
+});
+
+test("(i) warn/off behavior and legitimate tool ordering", async () => {
+	const warn = makeExtension({ env: { PI_SWARM_GATE_MODE: "warn" }, config: { reanchorInterval: 1 } });
+	const warnCtx = createCtx();
+	const history = transcriptWithToolResult();
+	assert.equal(await warn.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, warnCtx), undefined);
+	assert.equal(await warn.emit("tool_call", { toolName: "write", input: { path: "b.ts" } }, warnCtx), undefined);
+	assert.equal(warnCtx.notifications.length, 1);
+	assert.match(warnCtx.notifications[0].message, /not blocked/i);
+	assert.match(warnCtx.notifications[0].message, /bash.*codemode.*external writes are not covered/i);
+	await warn.emit("tool_execution_end", toolEnd("read"), warnCtx);
+	assert.ok((await warn.emit("context", { type: "context", messages: history }, warnCtx))?.messages.at(-1));
+
+	const off = makeExtension({ env: { PI_SWARM_GATE_MODE: "off" }, config: { reanchorInterval: 1 } });
+	const offCtx = createCtx();
+	await off.emit("before_agent_start", promptEvent("user"), offCtx);
+	assert.equal(await off.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, offCtx), undefined);
+	await off.emit("tool_execution_end", toolEnd("read"), offCtx);
+	assert.equal(await off.emit("context", { type: "context", messages: history }, offCtx), undefined);
+
+	const order = makeExtension({ config: { reanchorInterval: 1 } });
+	const orderCtx = createCtx();
+	await order.emit("before_agent_start", promptEvent("user"), orderCtx);
+	await order.emit("tool_execution_end", toolEnd("read"), orderCtx);
+	const unresolved = [
+		{ role: "user", content: "do work", timestamp: 1 },
+		{ role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }], timestamp: 2 },
+	];
+	assert.equal(await order.emit("context", { type: "context", messages: unresolved }, orderCtx), undefined, "never inject between tool call and result");
+	const deferred = await order.emit("context", { type: "context", messages: history }, orderCtx);
+	assert.ok(deferred?.messages.at(-1), "reminder stays pending until tool results exist");
+	assert.deepEqual(deferred.messages.slice(0, 3), history);
+});
+
+test("(j) injected reminder is ordered after tool results and nested calls track by ID", async () => {
+	const ext = makeExtension({ config: { reanchorInterval: 1 } });
+	const ctx = createCtx();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await ext.emit("tool_execution_end", toolEnd("read", { toolCallId: "n1", parentToolCallId: "p1" }), ctx);
+	assert.equal(await ext.emit("context", { type: "context", messages: transcriptWithToolResult() }, ctx), undefined, "nested/child calls do not count");
+	// A child teams call uses its own toolCallId and is cleaned up independently.
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "child/1", parentToolCallId: "parent", input: { action: "member_status" } }, ctx);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "child/1", parentToolCallId: "parent" }), ctx);
+	await ext.emit("tool_execution_end", toolEnd("read", { toolCallId: "r1" }), ctx);
+	const history = transcriptWithToolResult();
+	const injected = await ext.emit("context", { type: "context", messages: history }, ctx);
+	assert.deepEqual(injected.messages.slice(0, history.length), history);
+	const last = injected.messages.at(-1);
+	assert.equal(last.role, "user");
+	const lastToolResult = history.findLastIndex((m) => m.role === "toolResult");
+	assert.ok(lastToolResult >= 0 && injected.messages.length - 1 > lastToolResult, "reminder follows the tool result");
+	// No non-tool message may sit between an assistant tool call and its matching tool result.
+	const callIndex = injected.messages.findIndex((m) => m.role === "assistant" && m.content?.some((b) => b.type === "toolCall"));
+	const resultIndex = injected.messages.findIndex((m) => m.role === "toolResult");
+	assert.equal(resultIndex, callIndex + 1, "tool result immediately follows the assistant tool call");
+});
+
+test("(l) actual Pi provider request ordering and transient user reminder", async (t) => {
+	const piRoot = findPiPackageRoot();
+	if (!piRoot) {
+		t.skip("Pi installation not found; cannot verify provider request pipeline");
+		return;
+	}
+	const { convertToLlm } = await import(
+		pathToFileURL(join(piRoot, "dist/core/messages.js")).href
+	);
+	const { transformMessages } = await import(
+		pathToFileURL(
+			join(piRoot, "node_modules/@earendil-works/pi-ai/dist/api/transform-messages.js"),
+		).href
+	);
+	const model = { provider: "test", api: "openai-completions", id: "test", input: ["text"] };
+
+	const ext = makeExtension({ config: { reanchorInterval: 2 } });
+	const ctx = createCtx();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await ext.emit("tool_execution_end", toolEnd("read", { toolCallId: "c1" }), ctx);
+	await ext.emit("tool_execution_end", toolEnd("read", { toolCallId: "c2" }), ctx);
+	const history = [
+		{ role: "user", content: "do work", timestamp: 1 },
+		{
+			role: "assistant",
+			content: [
+				{ type: "toolCall", id: "c1", name: "read", arguments: {} },
+				{ type: "toolCall", id: "c2", name: "read", arguments: {} },
+			],
+			api: "openai-completions",
+			provider: "test",
+			model: "test",
+			stopReason: "toolUse",
+			timestamp: 2,
+		},
+		{ role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "text", text: "a" }], isError: false, timestamp: 3 },
+		{ role: "toolResult", toolCallId: "c2", toolName: "read", content: [{ type: "text", text: "b" }], isError: false, timestamp: 4 },
+	];
+	const result = await ext.emit("context", { type: "context", messages: history }, ctx);
+	assert.equal(result.messages.length, history.length + 1);
+	const injected = result.messages.at(-1);
+	assert.equal(injected.role, "user");
+	assert.ok(Array.isArray(injected.content));
+	assert.equal(injected.content[0].type, "text");
+	assert.equal(typeof injected.timestamp, "number");
+	assert.match(injected.content[0].text, /stop doing implementation yourself/i);
+	const providerMessages = transformMessages(convertToLlm(result.messages), model);
+	assert.deepEqual(
+		providerMessages.map((m) => m.role),
+		["user", "assistant", "toolResult", "toolResult", "user"],
+	);
+	assert.ok(
+		!JSON.stringify(providerMessages).includes("No result provided"),
+		"no synthetic tool results inserted before the reminder",
+	);
+	assert.equal(providerMessages.at(-1).role, "user");
+	assert.match(providerMessages.at(-1).content[0].text, /Swarm workflow re-anchor/);
+
+	// While any tool call lacks a result, the reminder must wait; Pi would otherwise
+	// synthesize a missing tool result before the injected user message.
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await ext.emit("tool_execution_end", toolEnd("read", { toolCallId: "c3" }), ctx);
+	await ext.emit("tool_execution_end", toolEnd("read", { toolCallId: "c4" }), ctx);
+	const unresolved = [
+		{ role: "user", content: "do work", timestamp: 1 },
+		{
+			role: "assistant",
+			content: [
+				{ type: "toolCall", id: "c3", name: "read", arguments: {} },
+				{ type: "toolCall", id: "c4", name: "read", arguments: {} },
+			],
+			api: "openai-completions",
+			provider: "test",
+			model: "test",
+			stopReason: "toolUse",
+			timestamp: 2,
+		},
+		{ role: "toolResult", toolCallId: "c3", toolName: "read", content: [{ type: "text", text: "a" }], isError: false, timestamp: 3 },
+	];
+	assert.equal(
+		await ext.emit("context", { type: "context", messages: unresolved }, ctx),
+		undefined,
+		"no reminder while a tool call is unresolved",
+	);
+	const completed = [
+		...unresolved,
+		{ role: "toolResult", toolCallId: "c4", toolName: "read", content: [{ type: "text", text: "b" }], isError: false, timestamp: 4 },
+	];
+	const deferred = await ext.emit("context", { type: "context", messages: completed }, ctx);
+	assert.equal(deferred.messages.at(-1).role, "user");
+	const deferredProvider = transformMessages(convertToLlm(deferred.messages), model);
+	assert.ok(!JSON.stringify(deferredProvider).includes("No result provided"));
+});
+
+test("PI_SWARM_REANCHOR_EVERY alias configures the interval", async () => {
+	const ext = makeExtension({ env: { PI_SWARM_REANCHOR_EVERY: "2" } });
+	const ctx = createCtx();
+	const history = transcriptWithToolResult();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await ext.emit("tool_execution_end", toolEnd("read"), ctx);
+	assert.equal(await ext.emit("context", { type: "context", messages: history }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("read"), ctx);
+	assert.equal((await ext.emit("context", { type: "context", messages: history }, ctx))?.messages.at(-1).role, "user");
+});
+
+test("(k) registered-but-inactive teams is unavailable and malformed delegate results do not reset", async () => {
+	const inactive = makeExtension({
+		config: { reanchorInterval: 2 },
+		tools: ["read", "bash", "edit", "write", "teams"],
+		activeTools: ["read", "bash", "edit", "write"],
+	});
+	const ctx = createCtx();
+	const history = transcriptWithToolResult();
+	await inactive.emit("before_agent_start", promptEvent("user"), ctx);
+	const status = createCtx();
+	await inactive.commands.get("swarm-gate").handler("", status);
+	assert.match(status.notifications.at(-1).message, /teamsAvailable=false/);
+	const blocked = await inactive.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx);
+	assert.equal(blocked?.block, true);
+	assert.match(blocked.reason, /not registered or active/i);
+	await inactive.emit("tool_execution_end", toolEnd("read"), ctx);
+	await inactive.emit("tool_call", { toolName: "teams", toolCallId: "i1", input: { action: "delegate" } }, ctx);
+	await inactive.emit("tool_execution_end", toolEnd("teams", { toolCallId: "i1", result: delegateResult() }), ctx);
+	await inactive.emit("tool_execution_end", toolEnd("read"), ctx);
+	assert.ok((await inactive.emit("context", { type: "context", messages: history }, ctx))?.messages.at(-1));
+
+	const malformed = makeExtension({ config: { reanchorInterval: 2 } });
+	const mctx = createCtx();
+	await malformed.emit("before_agent_start", promptEvent("user"), mctx);
+	for (const result of ["", { details: { action: "delegate" } }, { details: { action: "delegate", teamId: "t", taskListId: "t", assignments: [] } }]) {
+		await malformed.emit("before_agent_start", promptEvent("user"), mctx);
+		await malformed.emit("tool_execution_end", toolEnd("read"), mctx);
+		await malformed.emit("tool_call", { toolName: "teams", toolCallId: "bad1", input: { action: "delegate" } }, mctx);
+		await malformed.emit("tool_execution_end", toolEnd("teams", { toolCallId: "bad1", result }), mctx);
+		await malformed.emit("tool_execution_end", toolEnd("read"), mctx);
+		assert.ok((await malformed.emit("context", { type: "context", messages: history }, mctx))?.messages.at(-1));
+	}
+});
+
+test("(m) /swarm-gate off clears reanchor, non-team and teams tracking", async () => {
+	const ext = makeExtension({ env: { PI_SWARM_GATE_MODE: "warn" }, config: { reanchorInterval: 1 } });
+	const ctx = createCtx();
+	const history = transcriptWithToolResult();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "t-off", input: { action: "delegate" } }, ctx);
+	await ext.emit("tool_call", { toolName: "edit", toolCallId: "e-off", input: { path: "a.ts" } }, ctx);
+	await ext.emit("tool_execution_end", toolEnd("edit", { toolCallId: "e-off" }), ctx);
+	assert.ok((await ext.emit("context", { type: "context", messages: history }, ctx))?.messages.at(-1));
+	await ext.commands.get("swarm-gate").handler("off", ctx);
+	await ext.commands.get("swarm-gate").handler("strict", ctx);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "t-off", result: delegateResult() }), ctx);
+	assert.equal(await ext.emit("context", { type: "context", messages: history }, ctx), undefined, "no stale reminder after off then strict");
+	const status = createCtx();
+	await ext.commands.get("swarm-gate").handler("", status);
+	assert.match(status.notifications.at(-1).message, /nonTeamCalls=0/);
+	assert.match(status.notifications.at(-1).message, /delegated=false/);
+});
+
+test("(n) historic orphaned tool call does not suppress reminder, latest unresolved batch does", async () => {
+	const ext = makeExtension({ config: { reanchorInterval: 1 } });
+	const ctx = createCtx();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await ext.emit("tool_execution_end", toolEnd("read", { toolCallId: "r1" }), ctx);
+	const orphan = {
+		role: "assistant",
+		content: [
+			{ type: "text", text: "working" },
+			{ type: "toolCall", id: "old-orphan", name: "read", arguments: {} },
+		],
+		timestamp: 1,
+	};
+	const complete = [
+		{ role: "user", content: "old prompt", timestamp: 1 },
+		orphan,
+		{ role: "user", content: "new prompt", timestamp: 2 },
+		{
+			role: "assistant",
+			content: [
+				{ type: "text", text: "current" },
+				{ type: "toolCall", id: "c1", name: "read", arguments: {} },
+			],
+			timestamp: 3,
+		},
+		{ role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "ok" }], timestamp: 4 },
+	];
+	const injected = await ext.emit("context", { type: "context", messages: complete }, ctx);
+	assert.ok(injected?.messages.at(-1), "historic orphan must not suppress re-anchor");
+
+	const unresolved = complete.slice(0, -1);
+	assert.equal(
+		await ext.emit("context", { type: "context", messages: unresolved }, ctx),
+		undefined,
+		"latest unresolved call defers reminder",
+	);
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await ext.emit("tool_execution_end", toolEnd("read", { toolCallId: "r2" }), ctx);
+	const batchedPartial = [
+		{ role: "user", content: "batch", timestamp: 1 },
+		{
+			role: "assistant",
+			content: [
+				{ type: "text", text: "parallel reads" },
+				{ type: "toolCall", id: "b1", name: "read", arguments: {} },
+				{ type: "toolCall", id: "b2", name: "read", arguments: {} },
+			],
+			timestamp: 2,
+		},
+		{ role: "toolResult", toolCallId: "b1", content: [{ type: "text", text: "a" }], timestamp: 3 },
+	];
+	assert.equal(await ext.emit("context", { type: "context", messages: batchedPartial }, ctx), undefined);
+	const batchedDone = [
+		...batchedPartial,
+		{ role: "toolResult", toolCallId: "b2", content: [{ type: "text", text: "b" }], timestamp: 4 },
+	];
+	assert.ok((await ext.emit("context", { type: "context", messages: batchedDone }, ctx))?.messages.at(-1));
+});
+
+test("(e) package.json declares extension, skill, and packs tests", () => {
 	const pkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
 	assert.ok(Array.isArray(pkg.pi?.extensions));
 	assert.ok(pkg.pi.extensions.some((entry) => entry.includes("extensions/swarm-workflow.ts")));
 	assert.ok(Array.isArray(pkg.pi?.skills));
 	assert.ok(pkg.pi.skills.some((entry) => entry.includes("skills")));
 	assert.ok(pkg.files.includes("extensions"));
+	assert.ok(pkg.files.includes("tests"));
 	assert.equal(pkg.scripts?.test, "node --test");
 	assert.ok(existsSync(join(repoRoot, "extensions/swarm-workflow.ts")));
 	assert.ok(existsSync(join(repoRoot, "skills/reliable-swarm-workflow/SKILL.md")));
+	const npm = process.platform === "win32" ? "npm.cmd" : "npm";
+	const packOutput = execFileSync(npm, ["pack", "--dry-run", "--json"], {
+		cwd: repoRoot,
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	const parsed = JSON.parse(packOutput);
+	const packed = Array.isArray(parsed) ? parsed[0] : parsed;
+	const paths = (packed?.files ?? []).map((entry) => entry.path);
+	assert.ok(paths.includes("tests/swarm-workflow.test.mjs"), "npm pack must include tests");
 });

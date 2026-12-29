@@ -8,12 +8,26 @@ type GateMode = "strict" | "warn" | "off";
 interface SwarmConfig {
 	mode: GateMode;
 	defaultModel?: string;
+	reanchorInterval: number;
 }
 
 const MODES: GateMode[] = ["strict", "warn", "off"];
 const DEFAULT_MODE: GateMode = "strict";
+const DEFAULT_REANCHOR_INTERVAL = 10;
 const GATE_TOOLS = new Set(["edit", "write"]);
 const DELEGATE_ACTIONS = new Set(["delegate", "task_assign"]);
+const REANCHOR_TEXT =
+	"Swarm workflow re-anchor: stop doing implementation yourself. Re-evaluate the remaining work against the user request, " +
+	"update the plan/split and plan/contract baseline and task list, delegate the next unit to a sub-agent via the `teams` tool, " +
+	"and keep the lead role for review, consensus, functional/stress tests, and verification. " +
+	"In strict mode edit/write are blocked at all times; delegate instead, or ask the user before using /swarm-gate warn|off.";
+
+function parseInterval(value: unknown): number | undefined {
+	const num = typeof value === "string" ? Number(value.trim()) : typeof value === "number" ? value : NaN;
+	if (!Number.isFinite(num)) return undefined;
+	const n = Math.floor(num);
+	return n > 0 ? n : undefined;
+}
 
 function parseMode(value: unknown): GateMode | undefined {
 	if (typeof value !== "string") return undefined;
@@ -35,7 +49,8 @@ function loadFileConfig(): Partial<SwarmConfig> {
 			typeof parsed.defaultModel === "string" && parsed.defaultModel.trim()
 				? parsed.defaultModel.trim()
 				: undefined;
-		return { mode, defaultModel };
+		const reanchorInterval = parseInterval(parsed.reanchorInterval ?? parsed.reanchorEvery);
+		return { mode, defaultModel, reanchorInterval };
 	} catch {
 		return {};
 	}
@@ -47,7 +62,12 @@ function loadConfig(): SwarmConfig {
 		parseMode(process.env.PI_SWARM_GATE_MODE) ?? file.mode ?? DEFAULT_MODE;
 	const envModel = process.env.PI_SWARM_DEFAULT_MODEL?.trim();
 	const defaultModel = envModel || file.defaultModel || undefined;
-	return { mode, defaultModel };
+	const reanchorInterval =
+		parseInterval(process.env.PI_SWARM_REANCHOR_INTERVAL) ??
+		parseInterval(process.env.PI_SWARM_REANCHOR_EVERY) ??
+		file.reanchorInterval ??
+		DEFAULT_REANCHOR_INTERVAL;
+	return { mode, defaultModel, reanchorInterval };
 }
 
 function buildPromptSection(defaultModel?: string): string {
@@ -60,7 +80,7 @@ function buildPromptSection(defaultModel?: string): string {
 		"1. Evaluate and decompose requirements; write a plan/contract before editing: goal/non-goals, owned/forbidden files, acceptance checks, budget.",
 		"   Pure Q&A still evaluates before answering; only trivial answers skip a team.",
 		"2. Delegate implementation to sub-agents through the `teams` tool; the lead must not write worker-owned implementation code itself.",
-		"   The lead may not edit before delegating; in strict mode the gate blocks `edit`/`write` until a delegation for this user turn.",
+		"   In strict mode lead `edit`/`write` stays blocked at all times, even after delegation; `bash`, `codemode` and external writes are not covered (workflow guard, not a sandbox or security boundary). Use /swarm-gate warn|off only if the user explicitly asks the lead to edit directly.",
 		"3. Lead and implementing sub-agent discuss disagreements with static analysis (source/diff/type checks, no speculation) and reach consensus before implementing changes.",
 		"   Mark unresolved items OPEN or BLOCKED; never resolve by rank.",
 		"4. " + modelLine,
@@ -91,9 +111,73 @@ function notify(ctx: any, message: string, level: "info" | "warning" = "info"): 
 	console.log(message);
 }
 
+function normalizeTeamsAction(action: unknown): string {
+	return typeof action === "string" && action.trim().length > 0 ? action.trim() : "delegate";
+}
+
+function hasNonEmptyString(value: unknown): value is string {
+	return typeof value === "string" && value.trim().length > 0;
+}
+
+function hasId(value: unknown): boolean {
+	return hasNonEmptyString(value) || (typeof value === "number" && Number.isFinite(value));
+}
+
+function isSuccessfulDelegate(event: any, action: string | undefined, teamsAvailable: boolean): boolean {
+	if (!teamsAvailable) return false;
+	if (!action || !DELEGATE_ACTIONS.has(action)) return false;
+	const rawResult = event?.result ?? {};
+	const nestedResult = rawResult?.result;
+	if (event?.isError || rawResult?.isError || nestedResult?.isError) return false;
+	const details = rawResult?.details ?? nestedResult?.details;
+	if (!details || typeof details !== "object" || Array.isArray(details)) return false;
+	if (details.error) return false;
+	if (details.action !== action) return false;
+	if (!hasNonEmptyString(details.teamId) || !hasNonEmptyString(details.taskListId)) return false;
+	if (action === "delegate") {
+		const assignments = details.assignments;
+		return (
+			Array.isArray(assignments) &&
+			assignments.some((entry: any) => entry && hasId(entry.taskId) && hasNonEmptyString(entry.assignee))
+		);
+	}
+	return hasId(details.taskId) && hasNonEmptyString(details.assignee);
+}
+
+function hasUnresolvedToolCalls(messages: any[]): boolean {
+	let lastUserIndex = -1;
+	for (let i = 0; i < messages.length; i += 1) {
+		const message = messages[i];
+		if (message && typeof message === "object" && message.role === "user") lastUserIndex = i;
+	}
+	let lastBatchIndex = -1;
+	let batchIds: string[] = [];
+	for (let i = lastUserIndex + 1; i < messages.length; i += 1) {
+		const message = messages[i];
+		if (!message || typeof message !== "object" || message.role !== "assistant" || !Array.isArray(message.content)) continue;
+		const ids = message.content
+			.filter((block: any) => block?.type === "toolCall" && block.id)
+			.map((block: any) => String(block.id));
+		if (ids.length > 0) {
+			lastBatchIndex = i;
+			batchIds = ids;
+		}
+	}
+	if (lastBatchIndex < 0) return false;
+	const resolved = new Set<string>();
+	for (let i = lastBatchIndex + 1; i < messages.length; i += 1) {
+		const message = messages[i];
+		if (message && typeof message === "object" && message.role === "toolResult" && message.toolCallId) {
+			resolved.add(String(message.toolCallId));
+		}
+	}
+	return batchIds.some((id) => !resolved.has(id));
+}
+
 export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 	const config = loadConfig();
 	const defaultModel = config.defaultModel;
+	const reanchorInterval = config.reanchorInterval;
 
 	let sessionMode: GateMode | undefined;
 	let delegated = false;
@@ -101,13 +185,23 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 	let editedSinceVerify = false;
 	let reminded = false;
 	let warnNotified = false;
+	let nonTeamCalls = 0;
+	let reanchorPending = false;
+	let anonEditSeq = 0;
+	const pendingTeamsCalls = new Map<string, string>();
+	const pendingEdits = new Set<string>();
 
 	const effectiveMode = (): GateMode => sessionMode ?? config.mode;
 
 	function teamsAvailable(): boolean {
 		try {
 			const tools = pi.getAllTools();
-			return Array.isArray(tools) && tools.some((tool: any) => tool?.name === "teams");
+			if (!Array.isArray(tools) || !tools.some((tool: any) => tool?.name === "teams")) return false;
+			const active = pi.getActiveTools();
+			return (
+				Array.isArray(active) &&
+				active.some((tool: any) => (typeof tool === "string" ? tool : tool?.name) === "teams")
+			);
 		} catch {
 			return false;
 		}
@@ -119,6 +213,10 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 		editedSinceVerify = false;
 		reminded = false;
 		warnNotified = false;
+		nonTeamCalls = 0;
+		reanchorPending = false;
+		pendingTeamsCalls.clear();
+		pendingEdits.clear();
 	}
 
 	pi.on("before_agent_start", (event: any, _ctx: any) => {
@@ -140,20 +238,20 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 
 		const toolName = event?.toolName;
 		if (toolName === "teams") {
-			const action = event?.input?.action;
-			if (action === undefined || DELEGATE_ACTIONS.has(action)) {
-				delegated = true;
+			if (typeof event?.toolCallId === "string") {
+				pendingTeamsCalls.set(event.toolCallId, normalizeTeamsAction(event?.input?.action));
 			}
 			return undefined;
 		}
-
 		if (!GATE_TOOLS.has(toolName)) return undefined;
 
-		if (mode === "strict" && !delegated) {
+		const coverage =
+			"bash/codemode and external writes are not covered by this gate; it is a workflow guard, not a sandbox or security boundary.";
+		if (mode === "strict") {
 			const missingTeams = !teamsAvailable();
 			const reason = missingTeams
-				? "Swarm gate: delegation is unavailable (the `teams` tool is not registered). Tell the user instead of editing directly; run /swarm-gate off to disable this gate."
-				: "Swarm gate: evaluate/split and write a contract, then delegate via the `teams` tool (action=delegate or task_assign) before editing. The lead must not edit before delegating; run /swarm-gate off to disable this gate.";
+				? `Swarm gate (strict): delegation is unavailable (the \`teams\` tool is not registered or active). Tell the user instead of editing directly. Lead edit/write is blocked at all times, even after delegation; ${coverage} Use /swarm-gate warn|off only if the user explicitly asks the lead to edit directly.`
+				: `Swarm gate (strict): lead edit/write is blocked at all times, even after delegation. Lead must not implement; delegate the change to a sub-agent via the \`teams\` tool, then review the diff and verify. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks the lead to edit directly.`;
 			return { block: true, reason };
 		}
 
@@ -161,26 +259,81 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 			warnNotified = true;
 			notify(
 				ctx,
-				"Swarm gate (warn mode): editing before delegation was recorded, not blocked. Delegate via the `teams` tool first.",
+				`Swarm gate (warn mode): lead edit/write was not blocked. ${coverage}`,
 				"warning",
 			);
 		}
 
-		edited = true;
-		editedSinceVerify = true;
+		const key = typeof event?.toolCallId === "string" ? event.toolCallId : `anon:${++anonEditSeq}`;
+		pendingEdits.add(key);
 		return undefined;
 	});
 
-	const clearVerificationFlag = (event: any) => {
+	pi.on("tool_execution_end", (event: any) => {
+		const toolCallId = typeof event?.toolCallId === "string" ? event.toolCallId : undefined;
+		const pendingAction = toolCallId ? pendingTeamsCalls.get(toolCallId) : undefined;
+		if (toolCallId) pendingTeamsCalls.delete(toolCallId);
+
 		const mode = effectiveMode();
 		if (mode === "off") return undefined;
-		if (event?.toolName === "bash" && !event?.isError && editedSinceVerify) {
-			editedSinceVerify = false;
+		if (event?.parentToolCallId) return undefined;
+
+		const toolName = event?.toolName;
+		if (toolName === "teams") {
+			const explicitAction =
+				typeof event?.args?.action === "string"
+					? normalizeTeamsAction(event.args.action)
+					: typeof event?.input?.action === "string"
+						? normalizeTeamsAction(event.input.action)
+						: undefined;
+			const action = pendingAction ?? explicitAction;
+			if (isSuccessfulDelegate(event, action, teamsAvailable())) {
+				delegated = true;
+				nonTeamCalls = 0;
+				reanchorPending = false;
+			}
+			return undefined;
 		}
+
+		if (mode === "warn") {
+			if (GATE_TOOLS.has(toolName)) {
+				if (toolCallId && pendingEdits.has(toolCallId)) {
+					pendingEdits.delete(toolCallId);
+				} else if (!toolCallId) {
+					const anon = [...pendingEdits].find((key) => key.startsWith("anon:"));
+					if (anon) pendingEdits.delete(anon);
+				}
+				if (!event?.isError) {
+					edited = true;
+					editedSinceVerify = true;
+				}
+			} else if (toolName === "bash" && !event?.isError) {
+				if (editedSinceVerify && pendingEdits.size === 0) editedSinceVerify = false;
+			}
+		}
+
+		nonTeamCalls += 1;
+		if (nonTeamCalls >= reanchorInterval) reanchorPending = true;
 		return undefined;
-	};
-	pi.on("tool_result", clearVerificationFlag);
-	pi.on("tool_execution_end", clearVerificationFlag);
+	});
+
+	pi.on("context", (event: any) => {
+		if (effectiveMode() === "off" || !reanchorPending) return undefined;
+		const messages = Array.isArray(event?.messages) ? event.messages : [];
+		if (hasUnresolvedToolCalls(messages)) return undefined;
+		reanchorPending = false;
+		nonTeamCalls = 0;
+		return {
+			messages: [
+				...messages,
+				{
+					role: "user",
+					content: [{ type: "text", text: REANCHOR_TEXT }],
+					timestamp: Date.now(),
+				},
+			],
+		};
+	});
 
 	pi.on("agent_before_settle", (event: any, _ctx: any) => {
 		const mode = effectiveMode();
@@ -189,7 +342,8 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 		reminded = true;
 		const content =
 			"Swarm gate reminder: an edit/write happened this turn and no bash verification ran after the last edit. " +
-			"Review the full diff, rerun the acceptance checks yourself, and report what was verified vs what remains unverified before finishing.";
+			"Review the full diff, have a separate sub-agent run functional and stress tests, check regression tests, " +
+			"and report what was verified vs what remains unverified before finishing.";
 		const entries = Array.isArray(event?.entries) ? event.entries : [];
 		return {
 			entries: [
@@ -217,6 +371,8 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 						`delegated=${delegated}`,
 						`edited=${edited}`,
 						`teamsAvailable=${teamsAvailable()}`,
+						`nonTeamCalls=${nonTeamCalls}`,
+						`reanchorEvery=${reanchorInterval}`,
 						`defaultModel=${defaultModel ?? "none"}`,
 					].join(" "),
 				);
@@ -227,6 +383,15 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 				return;
 			}
 			sessionMode = requested;
+			if (requested === "off") {
+				pendingEdits.clear();
+				edited = false;
+				editedSinceVerify = false;
+				reminded = false;
+				nonTeamCalls = 0;
+				reanchorPending = false;
+				pendingTeamsCalls.clear();
+			}
 			notify(ctx, `Swarm gate mode set to ${requested}.`);
 		},
 	});

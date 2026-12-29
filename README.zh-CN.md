@@ -8,8 +8,9 @@
 `reliable-swarm-workflow`、其可视化指南以及一键安装脚本。
 它涵盖多 agent（蜂群）协作与验证：拆解需求并编写计划/契约、实现前由主 agent
 与实现子 agent 通过静态分析达成共识、将实现委派给子 agent、由独立的全新上下文
-子 agent 执行功能与压力测试并只报告实测结果、现有功能回归保护、强制验收门禁、
-失败修复循环，以及如实区分已验证/未验证的交接报告。
+子 agent 执行功能测试（仅在适合时执行压力测试）并只报告实测结果、现有功能回归保护、
+验收门禁、失败修复循环，以及如实区分已验证/未验证的交接报告。这些工作流规则属于
+指令，不是文件系统沙盒，也不是经过机械验证的证明。
 
 该技能与具体领域无关，不依赖任何特定仓库、设备、账号或外部服务。
 
@@ -20,10 +21,11 @@
 - 契约、委派包与主 agent 职责。
 - 共识驱动的实现：主 agent 与负责实现的子 agent 在改代码前通过静态分析
   （源码/diff/类型检查，不靠猜测）解决分歧；未解决项保持 OPEN/BLOCKED。
-- 由独立的全新上下文子 agent 执行功能与压力测试，只报告实测结果/证据；
-  同时严格保护现有功能，失败时干净回退。
+- 由独立的全新上下文子 agent 执行功能测试，只在适合时执行压力测试（否则记录
+  “未测试”，不编造结果），只报告实测结果/证据；同时保护现有功能，失败时干净回退。
 - 独立评审、证据交换与共识。
-- 强制验收门禁、返工循环与过期任务处理。
+- 工作流策略要求的验收门禁、返工循环与过期任务处理。这些门禁属于指令，
+  不是自动强制执行的检查。
 - 与供应商无关的模型能力/成本路由：**只询问一次常驻默认
   模型，记录后复用，不要为每个任务重复询问**，
   按角色分配成本档位、低成本子 agent 与强评审员的权衡、
@@ -126,7 +128,7 @@ flowchart TD
     CONSENSUS -- "是" --> RECORD["记录问题、双方证据、商定行动及仍未验证项"]
   end
 
-  subgraph GATES["阶段 5：强制验收门禁 1-8"]
+  subgraph GATES["阶段 5：验收门禁 1-8（工作流策略）"]
     G1["门禁 1 状态与所有权：git status --short；列出每个已修改和未跟踪文件"]
     OPEN --> G1
     RECORD --> G1
@@ -298,7 +300,7 @@ flowchart TD
 |---|---|---|
 | 任务是否简单？ | 一行回答、拼写错误、单一明显修复：跳过蜂群，做最小检查或修复。不确定：问独立评审员是否会改变结果。 | 交付答案并说明检查了什么。 |
 | 风险、不确定性、影响范围与成本 | 评估错误改动的影响、歧义程度与可逆性。不要为低风险有界工作增加蜂群开销。 | 团队形态与模型档位已写明。 |
-| 团队形态 | 小型单文件：1 个子 agent + 1 个独立功能/压力测试员（主 agent 可评审）。多文件：主 agent + 2-4 个负责互不重叠单元的子 agent + 独立功能/压力测试员 + 评审员。高风险或共享目标：主 agent + 每个共享资源单一所有者 + 独立功能/压力测试员 + 独立验证员。 | 形态与风险和规模匹配；测试员绝不是实现者。 |
+| 团队形态 | 小型单文件：1 个子 agent + 1 个独立功能测试员（适合时加压力测试；主 agent 可评审）。多文件：主 agent + 2-4 个负责互不重叠单元的子 agent + 独立功能测试员（适合时加压力测试）+ 评审员。高风险或共享目标：主 agent + 每个共享资源单一所有者 + 独立功能测试员（适合时加压力测试）+ 独立验证员。 | 形态与风险和规模匹配；测试员绝不是实现者；未运行压力测试需记作“未测试”。 |
 | 实现共识 | 主 agent 与负责实现的子 agent 通过静态分析（源码/diff/类型检查，不靠猜测）解决分歧，并在修改实现前达成共识；未解决项保持 OPEN/BLOCKED。 | 实现前已记录共识。 |
 | 各角色模型档位 | 按下文路由表选择档位；可用时使用按任务模型覆盖或派生选项。 | 每个角色都有分配档位，且评审员至少匹配风险级别。 |
 
@@ -370,7 +372,7 @@ flowchart TD
 |---|---|---|
 | 原始材料 | 评审员读取原始 diff、源码和证据，而不只看子 agent 摘要；若只有摘要，不接受 | 仅基于文字的评审 |
 | 实现共识 | 主 agent 与负责实现的子 agent 通过静态分析（源码/diff/类型检查，不靠猜测）讨论分歧，并在修改实现前达成共识；未解决项标记为 OPEN/BLOCKED | 带着未解决分歧或猜测开始实现 |
-| 独立功能 + 压力测试员 | 独立子 agent（全新上下文，非实现者）运行客观的功能与压力测试，不修改代码，只报告实测结果/证据（命令、原始输出、通过/失败、限制） | 测试员就是实现者，或只报告没有原始测量的结论 |
+| 独立功能测试员（适合时加压力测试） | 独立子 agent（全新上下文，非实现者）运行客观的功能测试，并在适合时运行压力测试；不修改代码，只报告实测结果/证据（命令、原始输出、通过/失败、限制）。若压力测试不适合或未运行，记录“未测试”；绝不编造压力测试结果 | 测试员就是实现者、只报告没有原始测量的结论，或编造压力测试结果 |
 | 回归保护 | 运行现有/回归测试及此前可用用例；任何回归都会阻止验收并要求干净回退 | 忽略回归或带回归验收 |
 | 具体论断 | 评审员提出可测试的论断，带 file:line、观察到的行为、日志摘录和假设 | 模糊意见 |
 | 作者回应 | 作者先独立回应：用证据逐条同意或反驳；说明不确定性；可质疑评审员 | 作者仅顺从或无证据同意 |
@@ -381,9 +383,10 @@ flowchart TD
 | 无效评审 | 拒绝只说看起来不错、忽略 diff、接受未运行测试或无证据驳回论断的评审；重做评审 | 接受无效评审 |
 | 项状态 | 将每一项分类为已验证、带明确保留条件测试过、未验证 | 将带保留条件项合并为已验证 |
 
-#### 阶段 5：强制验收门禁 1-8
+#### 阶段 5：验收门禁 1-8（工作流策略）
 
-按顺序运行；绝不因为子 agent 说通过就跳过。任一门禁失败，把确切失败证据
+按顺序运行；绝不因为子 agent 说通过就跳过。这些门禁是主 agent 检查的工作流
+指令，不是自动强制执行的检查。任一门禁失败，把确切失败证据
 （`file:line`、命令、预期结果）发给所有者，返工，并从门禁 1 重新运行。
 
 | 门禁 | 目的 | 命令或检查 | 通过条件 |
@@ -392,7 +395,7 @@ flowchart TD
 | 2 | 完整 diff 评审 | `git diff`；阅读每个改动的源码、脚本或配置文件 | 无回归、无残留调试代码、无未验证假设；保留既有修复 |
 | 3 | 独立构建、测试、lint | 项目记录的测试/构建/lint 命令，例如 `<project test command>`；脚本/配置语法检查 | 0 错误；警告符合项目策略；遵守错误策略 |
 | 4 | 证据审计 | 重新计算关键指标；`sha256sum <artifact>`；检查 mtime 与大小 | 产物身份与原始数据一致，而非子 agent 文字描述 |
-| 5 | 功能、压力与回归 | 独立的全新上下文测试员运行功能与压力测试；重跑现有/回归测试及此前可用用例 | 功能与压力结果已实测并报告；新行为通过且旧用例仍通过；任何回归阻止验收 |
+| 5 | 功能、回归与适合时的压力测试 | 独立的全新上下文测试员运行功能测试，并在适合时运行压力测试；重跑现有/回归测试及此前可用用例 | 功能结果已实测并报告；仅在适合时实测压力结果，否则记作“未测试”；新行为通过且旧用例仍通过；任何回归阻止验收 |
 | 6 | 失败与回滚 | 触发或检查失败模式；确认干净回退 | 失败清晰暴露；改动可干净回退 |
 | 7 | 评审共识 | 检查每个实质评审点 | 每个点已关闭，或明确标为 OPEN 或 BLOCKED |
 | 8 | 验收 | 确认共识及门禁 1-7 通过；主 agent 仅在获授权或属于声明任务时提交、推送或合并 | 已接受且遵守授权；仅在共识与全部门禁通过后提交 |
@@ -482,6 +485,12 @@ External actions: <approved target, before/after state, or not applicable>
 该工作流不保证：
 
 - 通过评审和测试不能证明不存在任何缺陷；它们按覆盖程度降低风险。
+- 门禁扩展不是沙盒。它只能拦截其注册的工具调用（例如 `edit`/`write`）；
+  `bash`、codemode、脚本及其他工具仍可修改文件，因此工作流规则是指令，
+  不是机械强制执行。
+- 共识与门禁规则是指令，不是机械证明的合规；主 agent 仍需亲自评审证据并重跑检查。
+- 压力测试只有在适合且实际运行时才是独立的；不适合或省略时应报告“未测试”，
+  不得编造结果。
 - 任何未明确运行的检查都是未验证；不要从子 agent 摘要或相关测试推断。
 - 关于环境、版本或工具的假设必须明确说明，不得静默假设。
 - 工作流是可选的；若配套蜂群插件不可用，用单 agent 加独立评审员/验证员
@@ -522,53 +531,71 @@ export PATH="$HOME/.npm-global/bin:$HOME/.local/bin:$PATH"
 在 macOS 上使用 Homebrew 时，`/opt/homebrew/bin` 和 `/usr/local/bin` 也是常见
 位置。更新 `PATH` 后，重新检查 `command -v pi` 和 `pi --version`。
 
-### 推荐：一条命令安装（网络健壮）
+### 推荐：一条命令安装
 
-这是主要安装路径：直接使用 git 和 npm，不需要从
-`raw.githubusercontent.com` 获取脚本。配套插件
-`@tmustier/pi-agent-teams` `0.5.5` 是包依赖，因此这一条命令会自动安装并加载它，
-无需第二条 `pi install`。
+这是主要安装路径。先下载脚本再运行（避免 `curl ... | sh` 管道用 0 退出码
+掩盖获取失败）：
 
 ```sh
-pi install git:github.com/super617/pi-develop-skill && pi list
+curl -fsSL https://raw.githubusercontent.com/super617/pi-develop-skill/main/install.sh -o /tmp/pi-develop-skill-install.sh && sh /tmp/pi-develop-skill-install.sh
 ```
 
-该包应出现在 `pi list` 输出中。`pi install` 会把包声明写入
-`~/.pi/agent/settings.json`；如更偏好项目范围，使用 `pi install --local <source>`。
+`install.sh` 会分别安装两个 Pi 包：
+
+1. 工作流包 `git:github.com/super617/pi-develop-skill`；
+2. 配套插件 `npm:@tmustier/pi-agent-teams`（仅在尚未安装时默认使用
+   `@0.5.5` 版本）。
+
+如果配套插件已单独安装，脚本会保留现有安装，避免重复添加；已有版本可能不同于
+`0.5.5`，不会升级或强制改成 `0.5.5`。如果尚未安装，脚本默认安装
+`npm:@tmustier/pi-agent-teams@0.5.5`。脚本不需要 `sudo`，不打印凭据，
+可安全重复运行，并在结束时打印 `pi list`。
+`pi install` 会把包声明写入 `~/.pi/agent/settings.json`。
+
+某些网络会屏蔽 `raw.githubusercontent.com`（例如通过 DNS sinkhole）。
+如果下载失败，请手动运行两条包安装命令：
+
+```sh
+pi install git:github.com/super617/pi-develop-skill
+pi install npm:@tmustier/pi-agent-teams
+pi list
+```
+
+直接运行 `pi install git:github.com/super617/pi-develop-skill` 只会安装工作流包，
+不会自动安装配套插件。原有的单独安装命令
+`pi install npm:@tmustier/pi-agent-teams` 仍然受支持。
 
 ### AI agent 一键安装
 
 当用户给出 GitHub URL `https://github.com/super617/pi-develop-skill`
 并要求安装时：
 
-1. 运行 `pi install git:github.com/super617/pi-develop-skill`。
-2. 如果找不到 `pi`，请在上文常见路径中查找，或运行 `install.sh`
-   （可安全重复运行，无需 `sudo`）。
-3. 用 `pi list` 验证该包已出现在列表中。
-4. 告知用户打开新的 Pi 会话（或运行 `/reload`）并检查
-   `/swarm-gate` 状态。
+1. 运行一条命令安装（先下载脚本，再运行）：
 
-不要单独安装 `@tmustier/pi-agent-teams`；它作为包依赖自动安装。
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/super617/pi-develop-skill/main/install.sh -o /tmp/pi-develop-skill-install.sh && sh /tmp/pi-develop-skill-install.sh
+   ```
 
-### 便捷方式：安装脚本
+2. 如果 raw 下载失败，手动运行两个包安装命令：
+   `pi install git:github.com/super617/pi-develop-skill` 和
+   `pi install npm:@tmustier/pi-agent-teams`。
+3. 如果找不到 `pi`，请在上文常见路径中查找并加入 `PATH`，或运行已下载的
+   `install.sh`（它会检查常见位置并给出明确错误；不要使用 `sudo`）。
+4. 用 `pi list` 验证工作流包与 `@tmustier/pi-agent-teams` 都出现在列表中。
+   告知用户打开新的 Pi 会话（或运行 `/reload`），检查 `/swarm-gate` 状态，
+   并验证 `/team id`、`/swarm` 和 `teams` 工具。
+5. 不要声称 `pi install git:...` 会自动安装配套插件；该插件是单独的 Pi 包。
+   如果保留了已有的单独插件安装，不要再重复添加，也不要声称脚本安装或强制
+   使用了 `0.5.5` 版本。
 
-[`install.sh`](install.sh) 执行单包安装并打印 `pi list`。它
-不需要 `sudo`，不打印凭据，且可安全重复运行。某些网络会
-屏蔽 `raw.githubusercontent.com`（例如通过 DNS sinkhole），且
-`curl ... | sh` 管道可能用 0 退出码掩盖获取失败。
-请先下载脚本，再运行：
+注意：修订后的双包安装器为预发布版本，尚未在 macOS 上做冒烟测试。
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/super617/pi-develop-skill/main/install.sh -o /tmp/pi-develop-skill-install.sh && sh /tmp/pi-develop-skill-install.sh
-```
-
-如果下载失败或 `raw.githubusercontent.com` 不可达，请改用上文的
-推荐命令 `pi install git:github.com/super617/pi-develop-skill && pi list`。
+### 安装脚本细节与本地测试
 
 脚本会在 `PATH` 或常见位置查找 `pi`
 （`$HOME/.npm-global/bin/pi`、`$HOME/.local/bin/pi`、`/opt/homebrew/bin/pi`、
 `/usr/local/bin/pi`）。设置 `PI_BIN=/path/to/pi` 可覆盖。测试本地检出时，可用
-环境变量覆盖包来源：
+环境变量覆盖工作流包来源：
 
 ```sh
 PI_DEVELOP_SKILL_SOURCE=/path/to/pi-develop-skill \
@@ -579,15 +606,19 @@ sh install.sh
 
 该工作流适用于任何 agent 或多 agent 配置。对于 Pi，配套插件
 [`@tmustier/pi-agent-teams`](https://github.com/tmustier/pi-agent-teams)
-作为包依赖自动安装（固定为 `0.5.5`），并提供示例所使用的运行时原语：
+是独立的 Pi 包；本包清单不会把它声明为依赖，也不固定其版本。一条命令安装器
+会在尚未安装时把它与工作流包分别安装，默认使用
+`npm:@tmustier/pi-agent-teams@0.5.5`；也可单独运行
+`pi install npm:@tmustier/pi-agent-teams` 安装。已有的单独安装会被原样保留
+（版本可能不同），不会重复添加或升级。它提供示例所使用的运行时原语：
 
 - 带状态与依赖关系的共享任务列表；
 - 队友会话、直接消息、广播及优雅的生命周期控制；
 - 用于 agent 驱动委派的 `teams` 工具与 `/swarm` 命令；
 - 可选的 git worktree 与会话分支，用于隔离队友。
 
-已在 Linux 和 macOS 上测试（macOS arm64 使用 Pi 0.73.1 与来自 npm 的
-插件 0.5.6；本包将依赖固定为 0.5.5）。
+此前的包安装流程已在 Linux 和 macOS arm64 上验证过（Pi 0.73.1 与来自 npm 的
+插件 0.5.6）。修订后的双包安装器为预发布版本，尚未在 macOS 上做冒烟测试。
 
 在 Pi 会话中验证插件：
 
@@ -601,23 +632,33 @@ sh install.sh
 ## 常驻蜂群门禁扩展
 
 本包内置 `extensions/swarm-workflow.ts`，这是一个常驻 Pi 扩展，
-它把强制蜂群工作流规则注入系统提示，并强制执行委派门禁，无需依赖技能自动触发。
+它把蜂群工作流规则注入系统提示，无需依赖技能自动触发。它是工具调用门禁与提醒，
+不是沙盒，也不是合规性的机械证明。
 
-- `strict`（默认）：阻止 `edit`/`write`，直到主 agent 在当前用户轮次通过
-  `teams` 调用（`delegate` 或 `task_assign`）完成委派；若编辑后未跟随成功的 bash 检查，
-  会在结束前提醒一次。
-- `warn`：从不阻止，仍跟踪委派/编辑状态并提醒一次。
+- `strict`（默认）：在整个任务期间阻止主 agent 的 `edit`/`write` 工具调用，
+  而不仅是委派前；`bash`、codemode 及其他工具不受拦截，仍可写文件，
+  所以主 agent 必须遵守策略。若编辑后未跟随成功的 `bash` 检查，
+  它还会发出提示性提醒。
+- `warn`：从不阻止，仍跟踪委派/编辑状态并发出提醒。
 - `off`：禁用提示段及所有门禁行为。
+
+在达到可配置数量的非 `teams` 工具调用后（默认 10 次），扩展会排队一条
+提示性重新锚定提醒，要求按用户请求重新评估剩余工作、更新计划/任务列表，
+并委派下一步实现，而不是以主 agent 身份直接编辑。可通过
+`PI_SWARM_REANCHOR_INTERVAL` 或 `<agentDir>/swarm-workflow.json` 中的
+`reanchorInterval` 设置间隔。
 
 使用 `/swarm-gate`（查看状态）或
 `/swarm-gate strict|warn|off` 更改会话模式。配置优先级从高到低为：
 会话命令 >
-环境变量（`PI_SWARM_GATE_MODE`、`PI_SWARM_DEFAULT_MODEL`）> 可选 JSON
-文件 `<agentDir>/swarm-workflow.json`（`mode`、`defaultModel`）> 默认值
-（`strict`，无默认模型）。`<agentDir>` 默认为 `~/.pi/agent`，并遵循
-`PI_CODING_AGENT_DIR`。该扩展文件只导入宿主类型和 Node 内置模块，
-但本包依赖 `@tmustier/pi-agent-teams` `0.5.5`；测试通过
-`npm test`（`node --test`）运行。
+环境变量（`PI_SWARM_GATE_MODE`、`PI_SWARM_DEFAULT_MODEL`、
+`PI_SWARM_REANCHOR_INTERVAL`）> 可选 JSON 文件
+`<agentDir>/swarm-workflow.json`（`mode`、`defaultModel`、`reanchorInterval`）>
+默认值（`strict`，无默认模型，10 次调用的重新锚定间隔）。`<agentDir>`
+默认为 `~/.pi/agent`，并遵循 `PI_CODING_AGENT_DIR`。该扩展文件只导入宿主
+类型和 Node 内置模块。配套插件是独立的 Pi 包，由 `install.sh` 或
+`pi install npm:@tmustier/pi-agent-teams` 安装；测试通过 `npm test`
+（`node --test`）运行。
 
 ## 使用技能
 
@@ -647,12 +688,16 @@ one variable at a time, review independently, and report verified vs unverified.
 1. 运行一条命令安装：
 
    ```sh
-   pi install git:github.com/super617/pi-develop-skill && pi list
+   curl -fsSL https://raw.githubusercontent.com/super617/pi-develop-skill/main/install.sh -o /tmp/pi-develop-skill-install.sh && sh /tmp/pi-develop-skill-install.sh
    ```
 
-2. 确认该包出现在 `pi list` 输出中，且技能文件
-   安装在 Pi agent 目录下。`@tmustier/pi-agent-teams` `0.5.5`
-   作为包依赖自动安装；不要单独安装它。
+   如果 raw 下载失败，手动运行两个包安装命令：
+   `pi install git:github.com/super617/pi-develop-skill` 和
+   `pi install npm:@tmustier/pi-agent-teams`。
+
+2. 确认工作流包和 `@tmustier/pi-agent-teams` 都出现在 `pi list` 输出中，
+   且技能文件安装在 Pi agent 目录下。配套插件是独立的 Pi 包；直接运行
+   `pi install git:...` 不会自动安装它。
 3. 在 Pi 会话中验证包已加载：agent 可调用 `teams` 工具，
    `/swarm` 可用，且 `/swarm-gate` 可报告状态。安装后请打开新会话（或运行 `/reload`）。
 4. 如果插件无法安装或不可用，说明该限制，

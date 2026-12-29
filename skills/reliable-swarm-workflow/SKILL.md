@@ -4,7 +4,7 @@ description: >-
   Domain-agnostic workflow for reliable multi-agent (swarm) collaboration and
   acceptance verification: splitting multi-step work, writing contracts,
   delegating with disjoint ownership, independent review and consensus,
-  mandatory acceptance gates, failed-fix rework loops, model/cost assignment
+  acceptance gates required by workflow policy, failed-fix rework loops, model/cost assignment
   across roles, and handling stalled or stale tasks. Use when a task spans
   multiple files or modules, needs parallel agents or delegation, requires
   review/acceptance before claiming success, investigates a regression or failed
@@ -46,7 +46,12 @@ The workflow works with any agent or multi-agent tool. For Pi, the optional
 companion plugin `@tmustier/pi-agent-teams` adds teammate sessions, a shared
 task list, messaging, and `/swarm`. It was tested with version 0.5.5.
 
-Install and verify:
+The workflow skill package and the companion plugin are separate Pi packages.
+The repository's `install.sh` (downloaded and run as shown in the README)
+installs both separately and keeps an existing standalone plugin install without
+duplicating it; that installer is pre-release and has not been smoke-tested on
+macOS. A direct `pi install git:github.com/super617/pi-develop-skill` installs
+only this workflow package; also install the plugin separately:
 
 ```sh
 pi install npm:@tmustier/pi-agent-teams
@@ -62,18 +67,27 @@ that limitation in the handoff report.
 
 This package also bundles an always-on Pi extension,
 `extensions/swarm-workflow.ts`, so the core workflow rules are injected into the
-system prompt without relying on skill auto-triggering. In `strict` mode (the
-default) it blocks `edit`/`write` until the lead delegates via a `teams` call
-(`delegate` or `task_assign`), reminds once if edits are not followed by a bash
-verification run, and resets per user turn. Modes are `strict`, `warn`, or `off`
-via `/swarm-gate <mode>`, environment (`PI_SWARM_GATE_MODE`,
-`PI_SWARM_DEFAULT_MODEL`), or `<agentDir>/swarm-workflow.json`.
+system prompt without relying on skill auto-triggering. It is a tool-call gate
+and reminder, not a filesystem sandbox: only the tool calls it intercepts (such
+as `edit`/`write`) can be gated, while `bash`, codemode, scripts and other tools
+can still modify files. In `strict` mode (the default) it blocks the lead's
+`edit`/`write` calls throughout the task, not just before delegation, emits an
+advisory reminder if edits are not followed by a successful `bash` check, and
+resets gate state per user turn. After a configurable number of non-`teams`
+tool calls (default 10), it queues an advisory re-anchor reminder to
+re-evaluate remaining work, update the plan/task list, and delegate the next
+step instead of editing as lead. Modes are `strict`, `warn`, or `off` via
+`/swarm-gate <mode>`, environment (`PI_SWARM_GATE_MODE`,
+`PI_SWARM_DEFAULT_MODEL`), or `<agentDir>/swarm-workflow.json`; the re-anchor
+interval is configured with `PI_SWARM_REANCHOR_INTERVAL` or `reanchorInterval`.
+Consensus, testing, and acceptance gates remain lead-checked workflow rules,
+not mechanical proof of compliance.
 
 ## Workflow overview
 
 ```
 assess & split -> contract -> static-analysis consensus -> delegate -> execute
-      -> separate functional + stress test -> independent review
+      -> separate functional test (+ stress when suitable) -> independent review
       -> accept or rework -> report & handoff
                  ^                 |
                  +---- rework <----+  (failed fix loop)
@@ -90,11 +104,12 @@ Scale the team to risk:
 The lead owns the contract, reviews diffs, reruns key checks and reports. The
 lead does not silently implement worker-owned changes.
 
-Every round uses a **separate functional + stress tester** (fresh context, not
-the implementer) that edits no code and reports only measured results. Lead and
-implementer resolve disagreements via static analysis (source/diff/type checks,
-no speculation) to consensus; unresolved items stay OPEN/BLOCKED, regressions
-block acceptance, and failed changes revert cleanly.
+Every round uses a **separate functional tester** (fresh context, not the
+implementer) that edits no code and reports only measured results; stress
+testing is added only when suitable for the task, otherwise it is reported as
+not tested. Lead and implementer resolve disagreements via static analysis
+(source/diff/type checks, no speculation) to consensus; unresolved items stay
+OPEN/BLOCKED, regressions block acceptance, and failed changes revert cleanly.
 
 ## Task split and ownership
 
@@ -131,8 +146,9 @@ Before delegating, write a short plan capturing:
 - **Budget** per worker (tool-call cap or time box).
 - **Final report format** expected from each worker.
 - **Consensus and verification plan**: static-analysis consensus before
-  changes; separate fresh-context functional/stress tester reporting only
-  measured results; and the regression baseline.
+  changes; separate fresh-context functional tester reporting only measured
+  results, with stress testing only when suitable (otherwise "not tested"); and
+  the regression baseline.
 
 The lead:
 
@@ -140,9 +156,10 @@ The lead:
 - writes the contract itself so workers cannot diverge;
 - resolves disagreements with the implementing sub-agent via static analysis
   until consensus before implementation, marking unresolved items OPEN/BLOCKED;
-- uses a separate fresh-context tester for functional and stress tests, accepts
-  only measured results, protects existing behavior with regression tests, and
-  commits only after consensus and all gates pass (when authorized);
+- uses a separate fresh-context tester for functional tests (stress only when
+  suitable; otherwise "not tested"), accepts only measured results, protects
+  existing behavior with regression checks, and commits only after consensus
+  and all gates pass (when authorized);
 - reviews every diff and reruns the key verification commands personally;
 - records any change to the plan when it happens, rather than quietly drifting;
 - never claims a result it did not observe or rerun.
@@ -215,9 +232,11 @@ Review is a two-way evidence exchange, not a rubber stamp.
   resolve disagreements with source/diff/type checks (no speculation) before
   code changes; unresolved items are OPEN/BLOCKED, not PASS or "fixed". Record
   issue, both sides' evidence, agreed action and what remains unverified.
-- **Separate functional + stress tester.** A fresh-context sub-agent (not the
-  implementer) runs objective functional and stress tests, edits no code, and
-  reports only measured results/evidence (commands, raw outputs, pass/fail, limits).
+- **Separate functional tester (stress when suitable).** A fresh-context
+  sub-agent (not the implementer) runs objective functional tests and, when
+  suitable, stress tests; it edits no code and reports only measured
+  results/evidence (commands, raw outputs, pass/fail, limits). If stress testing
+  is unsuitable or omitted, report "not tested" and never invent results.
 - An independent verifier reruns tests/checks from a documented command and
   inspects actual artifacts (e.g. checksums via `sha256sum`, mtimes, contents).
 - Distinguish three states for every item: **verified**, **tested with a stated
@@ -227,9 +246,11 @@ Treat invalid review as a failure: a review that only says "looks good",
 ignores the diff, accepts an unrun test, or dismisses a claim without evidence
 must be rejected and redone.
 
-## Acceptance gates (mandatory)
+## Acceptance gates (workflow policy)
 
-Run these in order; do not skip because a worker said "passed":
+These gates are required by workflow policy but are instructions, not automatic
+checks or mechanical proof; the lead must verify them. Run them in order, and do
+not skip because a worker said "passed":
 
 1. **State / ownership check**: `git status --short`; list every modified and
    untracked file; confirm disjoint ownership and no unintended edits.
@@ -241,10 +262,11 @@ Run these in order; do not skip because a worker said "passed":
    warning/error policy. Run appropriate syntax checks for scripts/configs.
 4. **Evidence audit**: recompute key metrics and verify artifact identity
    (checksums, timestamps, sizes) against the raw data, not the worker's prose.
-5. **Functional, stress, and regression checks**: a separate fresh-context
-   tester runs objective functional and stress tests and reports measured
-   results/evidence; rerun existing/regression tests and previously working
-   cases; any regression blocks acceptance and reverts cleanly.
+5. **Functional, regression, and stress-when-suitable checks**: a separate
+   fresh-context tester runs objective functional tests and, when suitable,
+   stress tests, and reports measured results/evidence; otherwise stress testing
+   is recorded as not tested; rerun existing/regression tests and previously
+   working cases; any regression blocks acceptance and reverts cleanly.
 6. **Failure / rollback check**: confirm failure modes surface clearly and the
    change can be reverted cleanly.
 7. **Review consensus**: every material review point closed or explicitly
@@ -274,8 +296,9 @@ When a change has no expected effect, makes things worse, or fails acceptance:
 6. **Reopen closed items** whenever new data contradicts a previous conclusion.
 
 The lead does not silently revert, patch around, or declare "fixed" without a
-re-run. After any fix, the separate fresh-context tester re-runs functional and
-stress tests; regression failures block acceptance and revert cleanly.
+re-run. After any fix, the separate fresh-context tester re-runs functional
+tests and, when suitable, stress tests (otherwise records not tested);
+regression failures block acceptance and revert cleanly.
 
 ## Swarm topology and communication
 
@@ -425,6 +448,12 @@ Models used: <role -> provider/model/version, cost/budget when known>
 
 - Passing review and tests cannot prove the absence of all defects; they reduce
   risk in proportion to coverage.
+- The gate extension is not a sandbox: it intercepts only the tool calls it
+  registers (such as `edit`/`write`), while `bash`, codemode, scripts and other
+  tools can still write files. Consensus, testing and gate compliance are
+  workflow instructions, not mechanically enforced proof.
+- Stress testing is independent only when suitable and actually run; if it is
+  unsuitable or omitted, report "not tested" and do not invent results.
 - Any check not explicitly run is marked unverified; do not infer it from a
   worker summary or a related test.
 - Assumptions about the environment, versions or tooling must be stated, not
