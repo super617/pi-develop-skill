@@ -565,9 +565,10 @@ External actions: <approved target, before/after state, or not applicable>
 - 通过评审和测试不能证明不存在任何缺陷；它们按覆盖程度降低风险。
 - 门禁扩展不是沙盒。在 strict 模式下，它会始终阻止主 agent 的
   `edit`/`write`，并在当前用户轮次尚无成功委派前阻止 `bash`/`codemode`，
-  迫使主 agent 先只读规划/写契约再委派。它只能拦截其注册的工具调用；
-  成功委派后 `bash` 可用于验证，外部写入、脚本及其他工具仍不受覆盖，
-  因此工作流规则是指令，不是机械强制执行。
+  同时强制 `swarm_plan` 分诊与计划预览的用户反馈等待、以及 `team_done` 前的
+  `swarm_review` 接受评审。它只能拦截其注册的工具调用；成功委派后 `bash`
+  可用于验证，外部写入、脚本及其他工具仍不受覆盖，因此它是工作流强制约束，
+  不是机械强制执行，也不保证计划/评审语义正确或证据真实完整。
 - 共识与门禁规则是指令，不是机械证明的合规；主 agent 仍需亲自评审证据并重跑检查。
 - 压力测试只有在适合且实际运行时才是独立的；不适合或省略时应报告“未测试”，
   不得编造结果。
@@ -717,12 +718,19 @@ sh install.sh
 
 - `strict`（默认）：在整个任务期间阻止主 agent 的 `edit`/`write` 工具调用，
   而不仅是委派前。它还会阻止 `bash` 和 `codemode`，直到当前用户轮次通过
-  `teams` 记录一次成功的 `delegate`/`task_assign`，迫使主 agent 只读规划后
-  先评估/拆分并委派实质工作（含调查/测试/验证）。成功委派后允许 `bash`
-  用于验证，但 `edit`/`write` 始终阻止。它仍不是沙盒：委派后 `bash` 仍可
-  写文件，外部写入不受覆盖，所以主 agent 必须遵守策略。若编辑后未跟随成功的
-  `bash` 检查，它还会发出提示性提醒；任务结束时若仍有 teammate 在线或任务未完成，
-  也会发出关闭团队的提醒。
+  `teams` 记录一次成功的 `delegate`/`task_assign`，迫使主 agent 先只读规划、
+  再评估/拆分并委派实质工作（含调查/测试/验证）。委派前必须先调用
+  `swarm_plan`，提供必需的严重度分诊（`trivial`/`small`/`medium`/`large`）、
+  分诊依据 `triageRationale`、复述的任务摘要 `taskSummary`、目标、步骤和验收项；
+  规划成功后会进入计划预览等待态：必须向用户展示计划预览，并在下一条用户消息
+  给出反馈/批准前继续阻止委派及实质性 `bash`/`codemode`；重新规划会再次要求
+  一轮用户反馈。成功委派后允许 `bash` 用于验证，但 `edit`/`write` 始终阻止；
+  `teams` 的 `team_done` 会被阻止，直到通过 `swarm_review` 以 `accept` 判定
+  记录主 agent 对子 agent 反馈、具体证据和理由的评审。它仍不是沙盒：委派后
+  `bash` 仍可写文件，外部写入不受覆盖，所以主 agent 必须遵守策略。若编辑后未
+  跟随成功的 `bash` 检查，它还会发出提示性提醒；若委派后没有已接受的评审，
+  结束前会发出评审提醒；任务结束时若仍有 teammate 在线或任务未完成，也会发出
+  关闭团队的提醒。这些是工作流强制约束，不是对计划、反馈或评审语义正确性的保证。
 - `warn`：从不阻止，仍跟踪委派/编辑状态并发出提醒。
 - `off`：禁用提示段及所有门禁行为。
 
@@ -761,12 +769,14 @@ sh install.sh
 
 - 提示段改为单人版本：不使用子 agent，规划后自己执行工作，用真实命令验证，
 报告已验证与未验证项，不要仅为满足流程而创建子 issue。
-- 注册 `swarm_plan` 工具，要求非空 `goal`、`steps`、`acceptance`（可选
-`nonGoals`）。在 strict 模式下，规划前允许 `read` 以及只读 Multica issue
-查询 bash（`multica issue get|comment list|children|runs|run-messages|
-timeline|list`，含 `$MULTICA_CLI_PATH`）；`edit`/`write`/`codemode` 和其他
-bash 会被阻止并给出 `call swarm_plan first` 原因。有效的 `swarm_plan` 调用
-会解锁当前轮次；无效调用不解锁，新的用户轮次会重新上锁。
+- 注册 `swarm_plan` 与 `swarm_review` 工具。`swarm_plan` 要求 `severity`
+（`trivial`/`small`/`medium`/`large`）、`triageRationale`、`taskSummary`、
+`goal`、`steps`、`acceptance`（可选 `nonGoals`）。在 strict 模式下，规划前允许
+`read` 以及只读 Multica issue 查询 bash（`multica issue get|comment list|
+children|runs|run-messages|timeline|list`，含 `$MULTICA_CLI_PATH`）；
+`edit`/`write`/`codemode` 和其他 bash 会被阻止并给出 `call swarm_plan first`
+原因。有效的 `swarm_plan` 调用会解锁当前轮次；无效调用不解锁，新的用户轮次会
+重新上锁。单人模式仍以规划优先，但不需要等待计划预览的用户反馈轮次。
 - 当 `teams` 可用或不在 Multica 中时，原有 strict 提示和门禁保持不变。
 `warn` 和 `off` 模式不变。
 

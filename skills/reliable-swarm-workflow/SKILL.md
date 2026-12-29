@@ -75,11 +75,20 @@ the lead's `edit`/`write` calls throughout the task, not just before delegation,
 and blocks `bash`/`codemode` until the current user turn has a successful
 `delegate`/`task_assign` via `teams`, so the lead must plan read-only and
 delegate substantive work (including investigations/tests/verification) first.
+In strict teams mode the lead must first call `swarm_plan` with a severity triage
+(`trivial`/`small`/`medium`/`large`), triage rationale, restated task summary,
+goal, steps and acceptance checks; the plan preview must be shown to the user
+and delegation/substantive `bash`/`codemode` stay blocked until the next user
+message gives feedback/approval. Re-planning requires another feedback turn.
 After a successful delegation `bash` is allowed for verification while
-`edit`/`write` stay blocked; `bash` can still write files and external writes
-are not covered, so workflow rules remain policy. It emits an advisory reminder
-if edits are not followed by a successful `bash` check, and resets gate state
-per user turn. After a configurable number of non-`teams`
+`edit`/`write` stay blocked; `team_done` is blocked until `swarm_review` records
+worker, result summary, raw evidence, judgment (`accept`/`rework`/`escalate`) and
+rationale, and only `accept` satisfies the gate. Solo mode also requires the
+triage fields but does not wait for a preview turn. `bash` can still write files
+and external writes are not covered, so workflow rules remain policy. It emits
+an advisory reminder if edits are not followed by a successful `bash` check, a
+review reminder before settling if a delegation has no accepted review, and
+resets gate state per user turn. After a configurable number of non-`teams`
 tool calls (default 10), it queues an advisory re-anchor reminder to
 re-evaluate remaining work, update the plan/task list, and delegate the next
 step instead of editing as lead. Before settling, it reads the current team
@@ -89,8 +98,9 @@ tasks). Modes are `strict`, `warn`, or `off` via
 `/swarm-gate <mode>`, environment (`PI_SWARM_GATE_MODE`,
 `PI_SWARM_DEFAULT_MODEL`), or `<agentDir>/swarm-workflow.json`; the re-anchor
 interval is configured with `PI_SWARM_REANCHOR_INTERVAL` or `reanchorInterval`.
-Consensus, testing, and acceptance gates remain lead-checked workflow rules,
-not mechanical proof of compliance.
+Consensus, testing, plan/review, and acceptance gates remain lead-checked
+workflow instructions, not mechanical enforcement or a semantic guarantee that
+plans, reviews or evidence are accurate or complete.
 
 ## Workflow overview
 
@@ -465,10 +475,12 @@ Models used: <role -> provider/model/version, cost/budget when known>
 - The gate extension is not a sandbox: it intercepts only the tool calls it
   registers. In strict mode it blocks `edit`/`write` at all times and blocks
   `bash`/`codemode` before a successful delegation in the current user turn;
-  after delegation `bash` is allowed for verification but can still write
-  files, and external writes, scripts and other tools are not covered.
-  Consensus, testing and gate compliance are workflow instructions, not
-  mechanically enforced proof.
+  it also enforces triaged `swarm_plan` with a plan-preview user feedback wait
+  and an accepted `swarm_review` before `team_done` in teams mode. After
+  delegation `bash` is allowed for verification but can still write files, and
+  external writes, scripts and other tools are not covered. Consensus, testing
+  and gate compliance are workflow instructions, not mechanical enforcement or
+  a semantic guarantee.
 - Stress testing is independent only when suitable and actually run; if it is
   unsuitable or omitted, report "not tested" and do not invent results.
 - Any check not explicitly run is marked unverified; do not infer it from a

@@ -589,10 +589,13 @@ What the workflow does not guarantee:
 - The gate extension is not a sandbox. In strict mode it blocks the lead's
   `edit`/`write` at all times and blocks `bash`/`codemode` before the current
   user turn has a successful delegation, forcing read-only planning/contract and
-  delegation first. It only intercepts the tool calls it registers; after a
-  successful delegation `bash` is allowed for verification, and external writes,
-  scripts and other tools are not covered, so workflow rules are policy, not
-  mechanical enforcement.
+  delegation first. It also enforces triaged `swarm_plan` with a plan-preview
+  user feedback wait and an accepted `swarm_review` before `team_done`. It only
+  intercepts the tool calls it registers; after a successful delegation `bash`
+  is allowed for verification, and external writes, scripts and other tools are
+  not covered, so it is workflow enforcement, not a sandbox, mechanical
+  enforcement, or a semantic guarantee that plans, reviews or evidence are
+  accurate or complete.
 - Consensus and gate rules are workflow instructions, not mechanically proven
   compliance; the lead must still review evidence and rerun checks.
 - Stress testing is independent only when suitable and actually run; when it
@@ -761,13 +764,23 @@ mechanical proof of compliance.
   task, not just before delegation. It also blocks `bash` and `codemode` until
   the current user turn records a successful `delegate`/`task_assign` via
   `teams`, so the lead must first evaluate/split and delegate substantive work
-  (including investigations/tests/verification) after read-only planning. After
-  a successful delegation `bash` is allowed for verification while `edit`/`write`
-  stay blocked. It is still not a sandbox: after delegation `bash` can write
-  files and external writes are not covered, so the lead must follow the policy.
-  It also emits an advisory reminder when edits are not followed by a
-  successful `bash` check, and a teardown reminder at task end if teammates
-  remain online or tasks are unfinished.
+  (including investigations/tests/verification) after read-only planning. Before
+  delegating, the lead must call `swarm_plan` with a required severity triage
+  (`trivial`/`small`/`medium`/`large`), triage rationale, restated task summary,
+  goal, steps and acceptance checks. After a successful plan the plan preview
+  must be shown to the user; delegation and substantive `bash`/`codemode` stay
+  blocked until the next user message supplies feedback/approval, and re-planning
+  requires another feedback turn. After delegation `bash` is allowed for
+  verification while `edit`/`write` stay blocked, and `teams` `team_done` is
+  blocked until a `swarm_review` call with judgment `accept` records the lead's
+  review of worker, result summary, concrete evidence and rationale. It is still
+  not a sandbox: after delegation `bash` can write files and external writes are
+  not covered, so the lead must follow the policy. It also emits an advisory
+  reminder when edits are not followed by a successful `bash` check, a review
+  reminder at task end if a delegation has no accepted review, and a teardown
+  reminder if teammates remain online or tasks are unfinished. This is workflow
+  enforcement, not a semantic guarantee that plans, feedback or reviews are
+  accurate.
 - `warn`: never blocks, still tracks delegation/edit state and emits the
   reminder.
 - `off`: disables the prompt section and all gate behavior.
@@ -808,13 +821,16 @@ unavailable, `strict` mode switches to solo instead of dead-blocking:
 - The prompt section becomes a solo variant: no sub-agents, do the work
 yourself after planning, verify with real commands, report verified vs
 unverified, and do not create child issues just to satisfy the workflow.
-- A `swarm_plan` tool is registered with required `goal`, `steps`, and
-`acceptance` (optional `nonGoals`). In strict mode `read` and read-only
-Multica issue inspection bash (`multica issue get|comment list|children|runs|
-run-messages|timeline|list`, including `$MULTICA_CLI_PATH`) are allowed
-before planning; `edit`/`write`/`codemode` and other bash are blocked with a
-`call swarm_plan first` reason. A valid `swarm_plan` call unlocks the turn;
-an invalid call does not, and a new user turn re-locks.
+- `swarm_plan` and `swarm_review` tools are registered. `swarm_plan` requires
+`severity` (`trivial`/`small`/`medium`/`large`), `triageRationale`,
+`taskSummary`, `goal`, `steps`, and `acceptance` (optional `nonGoals`). In strict
+mode `read` and read-only Multica issue inspection bash (`multica issue
+get|comment list|children|runs|run-messages|timeline|list`, including
+`$MULTICA_CLI_PATH`) are allowed before planning; `edit`/`write`/`codemode` and
+other bash are blocked with a `call swarm_plan first` reason. A valid
+`swarm_plan` call unlocks the turn; an invalid call does not, and a new user
+turn re-locks. Solo mode remains plan-first but does not need the teams
+plan-preview user feedback wait.
 - When `teams` is available, or outside Multica, the existing strict prompt
 and gate are unchanged. `warn` and `off` are unchanged.
 

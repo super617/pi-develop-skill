@@ -206,6 +206,17 @@ test("(a) prompt section injected in strict and absent in off", async () => {
 	assert.match(section, /bash.*codemode.*external writes are not covered/i);
 	assert.match(section, /not a sandbox or security boundary/i);
 	assert.match(section, /\/swarm-gate warn\|off only if the user explicitly asks/i);
+	assert.match(section, /swarm_plan/);
+	assert.match(section, /severity triage \(trivial\|small\|medium\|large\)/i);
+	assert.match(section, /triageRationale/);
+	assert.match(section, /taskSummary/);
+	assert.match(section, /plan preview.*user feedback/i);
+	assert.match(section, /swarm_review/);
+	assert.match(section, /result summary/i);
+	assert.match(section, /raw evidence/i);
+	assert.match(section, /accept\/rework\/escalate/i);
+	assert.match(section, /never self-certify/i);
+	assert.match(section, /re-plan/i);
 	assert.ok(section.split("\n").length <= 25, "prompt section must stay compact");
 
 	const off = makeExtension({ env: { PI_SWARM_GATE_MODE: "off" } });
@@ -1007,6 +1018,9 @@ test("(p) multica detection markers and solo prompt injection", async () => {
 		assert.match(section, /verify with functional/i);
 		assert.match(section, /verified vs unverified/i);
 		assert.match(section, /child issues/i);
+		assert.match(section, /severity/);
+		assert.match(section, /triageRationale/);
+		assert.match(section, /taskSummary/);
 		assert.ok(section.split("\n").length <= 25, "solo prompt section must stay compact");
 		const blocked = await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx);
 		assert.equal(blocked?.block, true);
@@ -1125,18 +1139,38 @@ test("(q) multica solo gate: bootstrap bash allowed, pre-plan blocked, swarm_pla
 		assert.equal(await ext.emit("tool_call", { toolName: "swarm_plan", input: {} }, ctx), undefined);
 		const tool = ext.registeredTools.get("swarm_plan");
 		assert.ok(tool, "swarm_plan tool must be registered");
-		const invalidSteps = await tool.execute("p1", { goal: "do it", steps: [], acceptance: ["npm test"] });
+		const basePlan = {
+			severity: "small",
+			triageRationale: "one repository issue with a bounded patch",
+			taskSummary: "fix the reported issue in the repository",
+			goal: "fix issue",
+			steps: ["read issue", "patch code"],
+			acceptance: ["npm test passes"],
+		};
+		const invalidSteps = await tool.execute("p1", { ...basePlan, steps: [] });
 		assert.equal(invalidSteps.isError, true);
 		assert.equal((await ext.emit("tool_call", { toolName: "edit", input: {} }, ctx))?.block, true, "invalid plan must not unlock");
-		const invalidGoal = await tool.execute("p2", { goal: "  ", steps: ["one"], acceptance: ["npm test"] });
+		const invalidGoal = await tool.execute("p2", { ...basePlan, goal: "  " });
 		assert.equal(invalidGoal.isError, true);
-		const valid = await tool.execute(
-			"p3",
-			{ goal: "fix issue", steps: ["read issue", "patch code"], acceptance: ["npm test passes"], nonGoals: "no refactor" },
-		);
+		const missingSeverity = await tool.execute("p2b", { ...basePlan, severity: "" });
+		assert.equal(missingSeverity.isError, true);
+		assert.match(missingSeverity.content[0].text, /severity/i);
+		const invalidSeverity = await tool.execute("p2c", { ...basePlan, severity: "huge" });
+		assert.equal(invalidSeverity.isError, true);
+		const missingRationale = await tool.execute("p2d", { ...basePlan, triageRationale: " " });
+		assert.equal(missingRationale.isError, true);
+		assert.match(missingRationale.content[0].text, /triageRationale/i);
+		const missingSummary = await tool.execute("p2e", { ...basePlan, taskSummary: "" });
+		assert.equal(missingSummary.isError, true);
+		assert.match(missingSummary.content[0].text, /taskSummary/i);
+		const valid = await tool.execute("p3", { ...basePlan, nonGoals: "no refactor" });
 		assert.notEqual(valid.isError, true);
+		assert.match(valid.content[0].text, /Severity: small/);
+		assert.match(valid.content[0].text, /Triage rationale: one repository issue/);
+		assert.match(valid.content[0].text, /Task summary: fix the reported issue/);
 		assert.match(valid.content[0].text, /Goal: fix issue/);
 		assert.match(valid.content[0].text, /Acceptance:/);
+		assert.match(valid.content[0].text, /Plan preview:.*user feedback\/approval/i);
 		assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx), undefined);
 		assert.equal(await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx), undefined);
 		assert.equal(await ext.emit("tool_call", { toolName: "write", input: { path: "b.ts" } }, ctx), undefined);
@@ -1198,5 +1232,206 @@ test("(r) multica adaptation preserves non-multica, teams-present, warn and off 
 		assert.equal("swarm_workflow" in offEvent.systemPromptOptions.sections, false);
 		assert.equal(await off.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, offCtx), undefined);
 		assert.equal(await off.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, offCtx), undefined);
+	});
+});
+
+const TRIAGED_PLAN = {
+	severity: "medium",
+	triageRationale: "multi-file change with a required verification step",
+	taskSummary: "restate the user request after splitting it into owned units",
+	goal: "deliver the requested change",
+	steps: ["inspect files", "delegate implementation", "verify results"],
+	acceptance: ["npm test passes", "git diff --check is clean"],
+};
+
+const VALID_REVIEW = {
+	worker: "worker-1",
+	taskId: "task-1",
+	resultSummary: "implemented the fix and ran the focused test",
+	evidence: "npm test: 34 pass; log at /tmp/test.log",
+	judgment: "accept",
+	rationale: "measured evidence covers the acceptance check",
+};
+
+test("(s) teams strict requires triaged swarm_plan and waits one user feedback turn before delegation", async () => {
+	const ext = makeExtension();
+	const ctx = createCtx();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	const planTool = ext.registeredTools.get("swarm_plan");
+	assert.ok(planTool, "swarm_plan must be registered");
+	assert.ok(ext.registeredTools.get("swarm_review"), "swarm_review must be registered");
+
+	const prePlanDelegate = await ext.emit("tool_call", { toolName: "teams", toolCallId: "d0", input: { action: "delegate" } }, ctx);
+	assert.equal(prePlanDelegate?.block, true);
+	assert.match(prePlanDelegate.reason, /call swarm_plan first/i);
+	assert.match(prePlanDelegate.reason, /severity/i);
+	assert.match(prePlanDelegate.reason, /triageRationale/);
+	assert.match(prePlanDelegate.reason, /taskSummary/);
+	const prePlanAssign = await ext.emit("tool_call", { toolName: "teams", toolCallId: "d0b", input: { action: "task_assign" } }, ctx);
+	assert.equal(prePlanAssign?.block, true);
+
+	const pendingPlan = await planTool.execute("plan-1", TRIAGED_PLAN);
+	assert.notEqual(pendingPlan.isError, true);
+	assert.match(pendingPlan.content[0].text, /Severity: medium/);
+	assert.match(pendingPlan.content[0].text, /Triage rationale: multi-file change/);
+	assert.match(pendingPlan.content[0].text, /Task summary: restate the user request/);
+	assert.match(pendingPlan.content[0].text, /Goal: deliver the requested change/);
+	assert.match(pendingPlan.content[0].text, /Steps: inspect files \| delegate implementation/);
+	assert.match(pendingPlan.content[0].text, /Acceptance: npm test passes/);
+	assert.match(pendingPlan.content[0].text, /Plan preview:.*user feedback\/approval before execution\/delegation/i);
+	assert.equal(pendingPlan.details.pendingUserFeedback, true);
+
+	const pendingDelegate = await ext.emit("tool_call", { toolName: "teams", toolCallId: "d1", input: { action: "delegate" } }, ctx);
+	assert.equal(pendingDelegate?.block, true);
+	assert.match(pendingDelegate.reason, /pending user feedback\/approval/i);
+	const pendingBash = await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx);
+	assert.equal(pendingBash?.block, true);
+	assert.match(pendingBash.reason, /pending user feedback\/approval/i);
+	const pendingCode = await ext.emit("tool_call", { toolName: "codemode", input: {} }, ctx);
+	assert.equal(pendingCode?.block, true);
+	assert.match(pendingCode.reason, /pending user feedback\/approval/i);
+
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	const status = createCtx();
+	await ext.commands.get("swarm-gate").handler("", status);
+	assert.match(status.notifications.at(-1).message, /planned=true/, "plan survives the feedback user turn");
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d2", input: { action: "delegate" } }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "d2", result: delegateResult() }), ctx);
+	assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx), undefined);
+
+	const replan = await planTool.execute("plan-2", { ...TRIAGED_PLAN, goal: "follow-up after feedback" });
+	assert.notEqual(replan.isError, true);
+	assert.equal(replan.details.pendingUserFeedback, true);
+	const reblockedAssign = await ext.emit("tool_call", { toolName: "teams", toolCallId: "d3", input: { action: "task_assign" } }, ctx);
+	assert.equal(reblockedAssign?.block, true);
+	assert.match(reblockedAssign.reason, /pending user feedback\/approval/i);
+	const reblockedBash = await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx);
+	assert.equal(reblockedBash?.block, true);
+	assert.match(reblockedBash.reason, /pending user feedback\/approval/i);
+
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d4", input: { action: "delegate" } }, ctx), undefined);
+
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	const resetBlock = await ext.emit("tool_call", { toolName: "teams", toolCallId: "d5", input: { action: "delegate" } }, ctx);
+	assert.equal(resetBlock?.block, true, "brand-new user turn with no pending preview resets plan");
+	assert.match(resetBlock.reason, /call swarm_plan first/i);
+});
+
+test("(t) team_done requires an accept swarm_review and new delegation resets review satisfaction", async () => {
+	const ext = makeExtension();
+	const ctx = createCtx();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	const planTool = ext.registeredTools.get("swarm_plan");
+	const reviewTool = ext.registeredTools.get("swarm_review");
+	await planTool.execute("plan-1", TRIAGED_PLAN);
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d1", input: { action: "delegate" } }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "d1", result: delegateResult() }), ctx);
+
+	const blocked = await ext.emit("tool_call", { toolName: "teams", toolCallId: "td1", input: { action: "team_done" } }, ctx);
+	assert.equal(blocked?.block, true);
+	assert.match(blocked.reason, /swarm_review/);
+	assert.match(blocked.reason, /team_done/);
+
+	for (const bad of [
+		{ ...VALID_REVIEW, worker: " " },
+		{ ...VALID_REVIEW, taskId: "" },
+		{ ...VALID_REVIEW, resultSummary: "" },
+		{ ...VALID_REVIEW, evidence: "  " },
+		{ ...VALID_REVIEW, judgment: "approve" },
+		{ ...VALID_REVIEW, rationale: "" },
+	]) {
+		const invalid = await reviewTool.execute("bad", bad);
+		assert.equal(invalid.isError, true);
+		assert.match(invalid.content[0].text, /Invalid swarm_review/);
+	}
+
+	const rework = await reviewTool.execute("r1", { ...VALID_REVIEW, judgment: "rework", rationale: "worker test failed" });
+	assert.notEqual(rework.isError, true);
+	assert.match(rework.content[0].text, /Worker: worker-1/);
+	assert.match(rework.content[0].text, /Task ID: task-1/);
+	assert.match(rework.content[0].text, /Result summary: implemented the fix/);
+	assert.match(rework.content[0].text, /Evidence: npm test: 34 pass/);
+	assert.match(rework.content[0].text, /Judgment: rework/);
+	assert.match(rework.content[0].text, /Rationale: worker test failed/);
+	assert.equal(rework.details.reviewRecorded, false);
+	assert.equal((await ext.emit("tool_call", { toolName: "teams", toolCallId: "td2", input: { action: "team_done" } }, ctx))?.block, true, "rework does not unlock team_done");
+
+	const escalate = await reviewTool.execute("r2", { ...VALID_REVIEW, taskId: undefined, judgment: "escalate" });
+	assert.notEqual(escalate.isError, true);
+	assert.equal(escalate.details.reviewRecorded, false);
+	assert.equal((await ext.emit("tool_call", { toolName: "teams", toolCallId: "td3", input: { action: "team_done" } }, ctx))?.block, true, "escalate does not unlock team_done");
+
+	const accept = await reviewTool.execute("r3", VALID_REVIEW);
+	assert.notEqual(accept.isError, true);
+	assert.match(accept.content[0].text, /accepted: yes/);
+	assert.equal(accept.details.reviewRecorded, true);
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "td4", input: { action: "team_done" } }, ctx), undefined);
+	assert.equal(await ext.emit("agent_before_settle", settleEvent(), ctx), undefined, "no review reminder after accept");
+
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d2", input: { action: "delegate" } }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "d2", result: delegateResult({ taskId: "task-2", assignee: "worker-2" }) }), ctx);
+	const reblocked = await ext.emit("tool_call", { toolName: "teams", toolCallId: "td5", input: { action: "team_done" } }, ctx);
+	assert.equal(reblocked?.block, true, "new successful delegation resets review satisfaction");
+});
+
+test("(u) review settle reminder fires once per turn; warn/off/solo do not require review", async () => {
+	const ext = makeExtension();
+	const ctx = createCtx();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	const planTool = ext.registeredTools.get("swarm_plan");
+	await planTool.execute("plan-1", TRIAGED_PLAN);
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d1", input: { action: "delegate" } }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "d1", result: delegateResult() }), ctx);
+
+	const first = await ext.emit("agent_before_settle", settleEvent(), ctx);
+	assert.equal(first?.continue, true);
+	const reminder = first.entries.find((entry) => entry.customType === "swarm-workflow-review");
+	assert.ok(reminder, "delegation without accepted review must remind");
+	assert.equal(reminder.type, "custom_message");
+	assert.equal(reminder.display, false);
+	assert.match(reminder.content, /swarm_review/);
+	assert.match(reminder.content, /resultSummary/);
+	assert.match(reminder.content, /evidence/);
+	assert.match(reminder.content, /accept\/rework\/escalate/);
+	assert.equal(await ext.emit("agent_before_settle", settleEvent(), ctx), undefined, "review reminder must not loop");
+
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await planTool.execute("plan-2", TRIAGED_PLAN);
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d2", input: { action: "delegate" } }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "d2", result: delegateResult() }), ctx);
+	const again = await ext.emit("agent_before_settle", settleEvent(), ctx);
+	assert.ok(again?.entries.some((entry) => entry.customType === "swarm-workflow-review"), "new turn/delegation resets the review reminder");
+
+	const warn = makeExtension({ env: { PI_SWARM_GATE_MODE: "warn" } });
+	const warnCtx = createCtx();
+	await warn.emit("before_agent_start", promptEvent("user"), warnCtx);
+	const warnPlan = await warn.registeredTools.get("swarm_plan").execute("wp", TRIAGED_PLAN);
+	assert.notEqual(warnPlan.isError, true);
+	assert.equal(warnPlan.details.pendingUserFeedback, false, "warn mode does not enter pending preview");
+	assert.equal(await warn.emit("tool_call", { toolName: "teams", toolCallId: "wd", input: { action: "delegate" } }, warnCtx), undefined);
+	await warn.emit("tool_execution_end", toolEnd("teams", { toolCallId: "wd", result: delegateResult() }), warnCtx);
+	assert.equal(await warn.emit("tool_call", { toolName: "teams", input: { action: "team_done" } }, warnCtx), undefined);
+	assert.equal(await warn.emit("agent_before_settle", settleEvent(), warnCtx), undefined, "warn mode does not require review");
+
+	const off = makeExtension({ env: { PI_SWARM_GATE_MODE: "off" } });
+	const offCtx = createCtx();
+	await off.emit("before_agent_start", promptEvent("user"), offCtx);
+	assert.equal(await off.emit("tool_call", { toolName: "teams", input: { action: "delegate" } }, offCtx), undefined);
+	assert.equal(await off.emit("tool_call", { toolName: "teams", input: { action: "team_done" } }, offCtx), undefined);
+	assert.equal(await off.emit("agent_before_settle", settleEvent(), offCtx), undefined, "off mode does not require review");
+
+	await withEnv({ MULTICA_TASK_ID: "task-1" }, async () => {
+		const solo = makeExtension({ tools: SOLO_TOOLS });
+		const soloCtx = createCtx();
+		await solo.emit("before_agent_start", promptEvent("user"), soloCtx);
+		const soloPlan = await solo.registeredTools.get("swarm_plan").execute("sp", TRIAGED_PLAN);
+		assert.notEqual(soloPlan.isError, true);
+		assert.equal(soloPlan.details.pendingUserFeedback, false, "solo mode does not wait for a preview turn");
+		assert.equal(await solo.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, soloCtx), undefined);
+		assert.ok(solo.registeredTools.get("swarm_review"), "swarm_review is registered in solo mode too");
 	});
 });
