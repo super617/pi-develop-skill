@@ -566,7 +566,11 @@ External actions: <approved target, before/after state, or not applicable>
 - 门禁扩展不是沙盒。在 strict 模式下，它会始终阻止主 agent 的
   `edit`/`write`，并在当前用户轮次尚无成功委派前阻止 `bash`/`codemode`，
   同时强制 `swarm_plan` 分诊与计划预览的用户反馈等待、以及 `team_done` 前的
-  `swarm_review` 接受评审。它只能拦截其注册的工具调用；成功委派后 `bash`
+  `swarm_review` 接受评审。严格 teams 模式还要求以 `planRequired:true` 派生
+  worker，且 `delegate`/`task_assign` 只接受已注册的显式 assignee；但配套插件
+  只强制每个 worker 的初始计划模式，后续计划外/有后果的操作依赖任务指令、
+  worker 与主 agent 的消息/审阅和 `swarm_review`，并非逐项强制的沙盒，因为
+  worker 不会加载此扩展。扩展只能拦截其注册的工具调用；成功委派后 `bash`
   可用于验证，外部写入、脚本及其他工具仍不受覆盖，因此它是工作流强制约束，
   不是机械强制执行，也不保证计划/评审语义正确或证据真实完整。
 - 共识与门禁规则是指令，不是机械证明的合规；主 agent 仍需亲自评审证据并重跑检查。
@@ -724,10 +728,19 @@ sh install.sh
   分诊依据 `triageRationale`、复述的任务摘要 `taskSummary`、目标、步骤和验收项；
   规划成功后会进入计划预览等待态：必须向用户展示计划预览，并在下一条用户消息
   给出反馈/批准前继续阻止委派及实质性 `bash`/`codemode`；重新规划会再次要求
-  一轮用户反馈。成功委派后允许 `bash` 用于验证，但 `edit`/`write` 始终阻止；
-  `teams` 的 `team_done` 会被阻止，直到通过 `swarm_review` 以 `accept` 判定
-  记录主 agent 对子 agent 反馈、具体证据和理由的评审。它仍不是沙盒：委派后
-  `bash` 仍可写文件，外部写入不受覆盖，所以主 agent 必须遵守策略。若编辑后未
+  一轮用户反馈。严格 teams 模式还强制每个 worker 都必须以 `planRequired:true`
+  派生：缺少该参数的 `member_spawn` 会被阻止，且 `delegate`/`task_assign`
+  只有在每个任务都有已通过 plan-required 模式派生的显式 assignee 时才放行
+  （不允许 `delegate` 自动补派生）。worker 在计划获批前保持只读：主 agent 必须
+  审阅每个 worker 的 `plan_approval_request`，调用 `plan_approve` 或
+  `plan_reject` 直到达成共识；可用 `team_message` 澄清计划，并在任务包中列出
+  允许范围以及需经主 agent 同意的计划外/有后果副作用操作。成功委派后允许
+  `bash` 用于验证，但 `edit`/`write` 始终阻止；`teams` 的 `team_done` 会被阻止，
+  直到通过 `swarm_review` 以 `accept` 判定记录主 agent 对子 agent 反馈、具体
+  证据和理由的评审。它仍不是沙盒：委派后 `bash` 仍可写文件，外部写入不受覆盖，
+  所以主 agent 必须遵守策略。配套插件只强制每个 worker 的初始计划模式，后续
+  计划外/有后果的操作依赖任务指令、`team_message`/主 agent 审阅与
+  `swarm_review`，并非逐项强制的沙盒，因为 worker 不会加载此扩展。若编辑后未
   跟随成功的 `bash` 检查，它还会发出提示性提醒；若委派后没有已接受的评审，
   结束前会发出评审提醒；任务结束时若仍有 teammate 在线或任务未完成，也会发出
   关闭团队的提醒。这些是工作流强制约束，不是对计划、反馈或评审语义正确性的保证。

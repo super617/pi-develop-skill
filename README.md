@@ -590,12 +590,17 @@ What the workflow does not guarantee:
   `edit`/`write` at all times and blocks `bash`/`codemode` before the current
   user turn has a successful delegation, forcing read-only planning/contract and
   delegation first. It also enforces triaged `swarm_plan` with a plan-preview
-  user feedback wait and an accepted `swarm_review` before `team_done`. It only
-  intercepts the tool calls it registers; after a successful delegation `bash`
-  is allowed for verification, and external writes, scripts and other tools are
-  not covered, so it is workflow enforcement, not a sandbox, mechanical
-  enforcement, or a semantic guarantee that plans, reviews or evidence are
-  accurate or complete.
+  user feedback wait and an accepted `swarm_review` before `team_done`. In strict
+  teams mode it additionally requires workers spawned with `planRequired:true`
+  and explicit registered assignees for `delegate`/`task_assign`, but the
+  companion plugin enforces only the initial per-worker plan mode; later
+  out-of-plan/consequential actions rely on task instructions, worker-to-lead
+  messaging/review and `swarm_review`, not a hard per-action sandbox, because
+  the worker does not load this extension. The extension only intercepts the
+  tool calls it registers; after a successful delegation `bash` is allowed for
+  verification, and external writes, scripts and other tools are not covered, so
+  it is workflow enforcement, not a sandbox, mechanical enforcement, or a
+  semantic guarantee that plans, reviews or evidence are accurate or complete.
 - Consensus and gate rules are workflow instructions, not mechanically proven
   compliance; the lead must still review evidence and rerun checks.
 - Stress testing is independent only when suitable and actually run; when it
@@ -770,17 +775,28 @@ mechanical proof of compliance.
   goal, steps and acceptance checks. After a successful plan the plan preview
   must be shown to the user; delegation and substantive `bash`/`codemode` stay
   blocked until the next user message supplies feedback/approval, and re-planning
-  requires another feedback turn. After delegation `bash` is allowed for
-  verification while `edit`/`write` stay blocked, and `teams` `team_done` is
-  blocked until a `swarm_review` call with judgment `accept` records the lead's
-  review of worker, result summary, concrete evidence and rationale. It is still
-  not a sandbox: after delegation `bash` can write files and external writes are
-  not covered, so the lead must follow the policy. It also emits an advisory
-  reminder when edits are not followed by a successful `bash` check, a review
-  reminder at task end if a delegation has no accepted review, and a teardown
-  reminder if teammates remain online or tasks are unfinished. This is workflow
-  enforcement, not a semantic guarantee that plans, feedback or reviews are
-  accurate.
+  requires another feedback turn. Strict teams mode also forces every worker to
+  be spawned with `planRequired:true`: `member_spawn` without it is blocked, and
+  `delegate`/`task_assign` are blocked unless every task has an explicit
+  assignee already spawned in plan-required mode (no auto-spawn fallback via
+  `delegate`). Workers stay read-only until the lead reviews each worker's
+  `plan_approval_request` and sends `plan_approve` or `plan_reject` to
+  consensus; use `team_message` for clarification, and list allowed scope plus
+  any out-of-plan/consequential side-effect action needing lead approval in task
+  packets. After delegation `bash` is allowed for verification while
+  `edit`/`write` stay blocked, and `teams` `team_done` is blocked until a
+  `swarm_review` call with judgment `accept` records the lead's review of worker,
+  result summary, concrete evidence and rationale. It is still not a sandbox:
+  after delegation `bash` can write files and external writes are not covered,
+  so the lead must follow the policy. The companion plugin enforces the initial
+  plan mode per worker only; later out-of-plan/consequential actions rely on
+  task instructions, `team_message`/lead review and `swarm_review`, not a hard
+  per-action sandbox, because the worker does not load this extension. It also
+  emits an advisory reminder when edits are not followed by a successful `bash`
+  check, a review reminder at task end if a delegation has no accepted review,
+  and a teardown reminder if teammates remain online or tasks are unfinished.
+  This is workflow enforcement, not a semantic guarantee that plans, feedback or
+  reviews are accurate.
 - `warn`: never blocks, still tracks delegation/edit state and emits the
   reminder.
 - `off`: disables the prompt section and all gate behavior.

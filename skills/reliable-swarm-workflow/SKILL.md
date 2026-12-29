@@ -80,6 +80,16 @@ In strict teams mode the lead must first call `swarm_plan` with a severity triag
 goal, steps and acceptance checks; the plan preview must be shown to the user
 and delegation/substantive `bash`/`codemode` stay blocked until the next user
 message gives feedback/approval. Re-planning requires another feedback turn.
+Strict teams mode also requires spawning workers with `planRequired:true`,
+delegating only to explicit registered assignees (no auto-spawn via `delegate`),
+and reviewing each worker's `plan_approval_request` with `plan_approve` or
+`plan_reject` until consensus; workers stay read-only until approved, use
+`team_message` for clarification, and task packets must list allowed scope plus
+any out-of-plan/consequential side-effect action needing lead approval. The
+companion plugin enforces only the initial per-worker plan mode: later
+out-of-plan/consequential actions rely on task instructions,
+`team_message`/lead review and `swarm_review`, not a hard per-action sandbox,
+because the worker does not load this extension.
 After a successful delegation `bash` is allowed for verification while
 `edit`/`write` stay blocked; `team_done` is blocked until `swarm_review` records
 worker, result summary, raw evidence, judgment (`accept`/`rework`/`escalate`) and
@@ -476,7 +486,12 @@ Models used: <role -> provider/model/version, cost/budget when known>
   registers. In strict mode it blocks `edit`/`write` at all times and blocks
   `bash`/`codemode` before a successful delegation in the current user turn;
   it also enforces triaged `swarm_plan` with a plan-preview user feedback wait
-  and an accepted `swarm_review` before `team_done` in teams mode. After
+  and an accepted `swarm_review` before `team_done` in teams mode. Strict teams
+  mode additionally requires plan-required worker spawns and explicit
+  registered assignees, but the companion plugin enforces only the initial
+  per-worker plan mode; later out-of-plan/consequential actions rely on task
+  instructions, worker-to-lead messaging/review and `swarm_review`, not a hard
+  per-action sandbox, because the worker does not load this extension. After
   delegation `bash` is allowed for verification but can still write files, and
   external writes, scripts and other tools are not covered. Consensus, testing
   and gate compliance are workflow instructions, not mechanical enforcement or

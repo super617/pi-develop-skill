@@ -88,13 +88,11 @@ function buildPromptSection(defaultModel?: string): string {
 	return [
 		"## Swarm workflow (mandatory, always on)",
 		"These rules apply to every task, including pure Q&A.",
-		"1. Evaluate and decompose requirements; write a plan/contract before editing (goal/non-goals, owned/forbidden files, acceptance checks, budget): first call `swarm_plan` with severity triage (trivial|small|medium|large), triageRationale, restated taskSummary, steps, acceptance. Show the plan preview and wait for user feedback/approval before delegation; re-plan if feedback changes the task.",
-		"   Pure Q&A still evaluates before answering; only trivial answers skip a team; never self-certify results.",
+		"1. Evaluate and decompose requirements; write a plan/contract before editing (goal/non-goals, owned/forbidden files, acceptance checks, budget): first call `swarm_plan` with severity triage (trivial|small|medium|large), triageRationale, restated taskSummary, steps, acceptance. Show the plan preview and wait for user feedback/approval before delegation; re-plan if feedback changes the task. Pure Q&A still evaluates before answering; only trivial answers skip a team; never self-certify results.",
 		"2. Iron rule: independent tasks (e.g. debugging, verification, install checks) MUST be parallel-delegated to separate sub-agents;",
 		"   the lead MUST NOT execute them itself — only read-only planning/contract work and post-delivery diff review/acceptance verification.",
 		"   In strict mode lead `edit`/`write` stays blocked at all times, even after delegation; `bash`/`codemode` are blocked before delegation and external writes are not covered (workflow guard, not a sandbox or security boundary). Use /swarm-gate warn|off only if the user explicitly asks to override.",
-		"3. Lead and implementing sub-agent discuss disagreements with static analysis (source/diff/type checks, no speculation) and reach consensus before implementing changes.",
-		"   Mark unresolved items OPEN or BLOCKED; never resolve by rank.",
+		"3. Lead and implementing sub-agent discuss disagreements with static analysis (source/diff/type checks, no speculation) and reach consensus before implementing changes. Mark unresolved items OPEN or BLOCKED; never resolve by rank.",
 		"4. " + modelLine,
 		"5. Every delegation packet must contain:",
 		"   goal and non-goals; owned files and forbidden files/actions; read-first references; deliverable paths;",
@@ -109,7 +107,10 @@ function buildPromptSection(defaultModel?: string): string {
 		"9. The lead verifies evidence and reruns key checks; commit only after consensus and all gates pass (only when authorized or part of the task).",
 		"   Report verified vs unverified items and the models used; never claim unmeasured results.",
 		"10. After each worker reports, call `swarm_review` with worker, result summary, raw evidence, accept/rework/escalate judgment and rationale before team_done or the final answer.",
-		"11. If the `teams` tool is absent from the available tools, tell the user delegation is unavailable instead of doing the work yourself.",
+		"11. Strict teams mode: spawn workers only with `teams({action:\"member_spawn\", name:\"...\", planRequired:true})` and delegate tasks only with explicit registered assignees.",
+		"   Wait for each worker's `plan_approval_request`, review the plan, and call `plan_approve` or `plan_reject` until consensus; workers stay read-only until approved.",
+		"   Workers message the lead via `team_message` for clarification; task packets list allowed scope and any out-of-plan/consequential side-effect action that must be messaged to the lead and agreed before execution.",
+		"12. If the `teams` tool is absent from the available tools, tell the user delegation is unavailable instead of doing the work yourself.",
 	].join("\n");
 }
 
@@ -188,6 +189,28 @@ function normalizeTeamsAction(action: unknown): string {
 
 function hasNonEmptyString(value: unknown): value is string {
 	return typeof value === "string" && value.trim().length > 0;
+}
+
+function sanitizeWorkerName(value: unknown): string {
+	if (typeof value !== "string") return "";
+	return value.trim().replace(/[^a-zA-Z0-9_-]/g, "-");
+}
+
+function isSuccessfulMemberSpawn(
+	event: any,
+	action: string | undefined,
+	planRequired: boolean,
+	teamsAvailable: boolean,
+): boolean {
+	if (!teamsAvailable || action !== "member_spawn" || planRequired !== true) return false;
+	const rawResult = event?.result ?? {};
+	const nestedResult = rawResult?.result;
+	if (event?.isError || rawResult?.isError || nestedResult?.isError) return false;
+	const details = rawResult?.details ?? nestedResult?.details;
+	if (!details || typeof details !== "object" || Array.isArray(details)) return false;
+	if (details.error || details.alreadyRunning) return false;
+	if (details.action !== action) return false;
+	return hasNonEmptyString(details.teamId) && hasNonEmptyString(details.name);
 }
 
 function hasId(value: unknown): boolean {
@@ -304,6 +327,8 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 	let reanchorPending = false;
 	let anonEditSeq = 0;
 	const pendingTeamsCalls = new Map<string, string>();
+	const pendingPlanRequiredSpawns = new Map<string, boolean>();
+	const planRequiredWorkers = new Set<string>();
 	const pendingEdits = new Set<string>();
 
 	const effectiveMode = (): GateMode => sessionMode ?? config.mode;
@@ -343,6 +368,7 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 		reviewAccepted = false;
 		reviewReminded = false;
 		pendingTeamsCalls.clear();
+		pendingPlanRequiredSpawns.clear();
 		pendingEdits.clear();
 	}
 
@@ -538,9 +564,21 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 			const action = normalizeTeamsAction(event?.input?.action);
 			if (typeof event?.toolCallId === "string") {
 				pendingTeamsCalls.set(event.toolCallId, action);
+				if (action === "member_spawn") {
+					pendingPlanRequiredSpawns.set(event.toolCallId, event?.input?.planRequired === true);
+				} else {
+					pendingPlanRequiredSpawns.delete(event.toolCallId);
+				}
 			}
 			if (mode === "strict" && teamsAvailable()) {
-				if (DELEGATE_ACTIONS.has(action)) {
+				if (action === "member_spawn") {
+					if (event?.input?.planRequired !== true) {
+						return {
+							block: true,
+							reason: `Swarm gate (strict): member_spawn requires planRequired:true so the worker starts read-only in plan mode, submits a plan_approval_request, and waits for lead consensus before acting. Spawn with teams({action:"member_spawn", name:"...", planRequired:true}). ${coverage} Use /swarm-gate warn|off only if the user explicitly asks to override.`,
+						};
+					}
+				} else if (DELEGATE_ACTIONS.has(action)) {
 					if (!planned) {
 						return {
 							block: true,
@@ -552,6 +590,30 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 							block: true,
 							reason: `Swarm gate (strict): the plan preview is pending user feedback/approval. Show the plan preview to the user and wait for the next user message before delegating or running substantive bash/codemode; call swarm_plan again if the task changes. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks to override.`,
 						};
+					}
+					if (action === "delegate") {
+						const tasks = Array.isArray(event?.input?.tasks) ? event.input.tasks : [];
+						const invalidAssignee =
+							tasks.length === 0 ||
+							tasks.some((task: any) => {
+								if (!task || typeof task !== "object") return true;
+								const assignee = sanitizeWorkerName(task.assignee);
+								return !assignee || !planRequiredWorkers.has(assignee);
+							});
+						if (invalidAssignee) {
+							return {
+								block: true,
+								reason: `Swarm gate (strict): delegate requires every task to have an explicit assignee registered from a planRequired:true member_spawn. Spawn each worker with teams({action:"member_spawn", name:"...", planRequired:true}) and delegate with explicit assignees; auto-spawn via delegate is disabled in strict mode. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks to override.`,
+							};
+						}
+					} else {
+						const assignee = sanitizeWorkerName(event?.input?.assignee);
+						if (!assignee || !planRequiredWorkers.has(assignee)) {
+							return {
+								block: true,
+								reason: `Swarm gate (strict): task_assign requires an assignee registered from a planRequired:true member_spawn. Spawn each worker with teams({action:"member_spawn", name:"...", planRequired:true}) and assign tasks to those explicit assignees. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks to override.`,
+							};
+						}
 					}
 				} else if (action === "team_done" && delegated && !reviewAccepted) {
 					return {
@@ -619,7 +681,11 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 	pi.on("tool_execution_end", (event: any) => {
 		const toolCallId = typeof event?.toolCallId === "string" ? event.toolCallId : undefined;
 		const pendingAction = toolCallId ? pendingTeamsCalls.get(toolCallId) : undefined;
-		if (toolCallId) pendingTeamsCalls.delete(toolCallId);
+		const pendingPlanRequired = toolCallId ? pendingPlanRequiredSpawns.get(toolCallId) : undefined;
+		if (toolCallId) {
+			pendingTeamsCalls.delete(toolCallId);
+			pendingPlanRequiredSpawns.delete(toolCallId);
+		}
 
 		const mode = effectiveMode();
 		if (mode === "off") return undefined;
@@ -634,6 +700,15 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 						? normalizeTeamsAction(event.input.action)
 						: undefined;
 			const action = pendingAction ?? explicitAction;
+			const explicitPlanRequired =
+				event?.args?.planRequired === true || event?.input?.planRequired === true;
+			const planRequired = pendingPlanRequired ?? explicitPlanRequired;
+			if (isSuccessfulMemberSpawn(event, action, planRequired, teamsAvailable())) {
+				const rawResult = event?.result ?? {};
+				const details = rawResult?.details ?? rawResult?.result?.details;
+				const workerName = sanitizeWorkerName(details?.name);
+				if (workerName) planRequiredWorkers.add(workerName);
+			}
 			if (isSuccessfulDelegate(event, action, teamsAvailable())) {
 				delegated = true;
 				nonTeamCalls = 0;
@@ -757,6 +832,7 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 						`solo=${soloMode()}`,
 						`planned=${planned}`,
 						`nonTeamCalls=${nonTeamCalls}`,
+						`planRequiredWorkers=${[...planRequiredWorkers].sort().join(",") || "none"}`,
 						`reanchorEvery=${reanchorInterval}`,
 						`defaultModel=${defaultModel ?? "none"}`,
 					].join(" "),
@@ -783,6 +859,8 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 				nonTeamCalls = 0;
 				reanchorPending = false;
 				pendingTeamsCalls.clear();
+				pendingPlanRequiredSpawns.clear();
+				planRequiredWorkers.clear();
 			}
 			notify(ctx, `Swarm gate mode set to ${requested}.`);
 		},

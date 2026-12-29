@@ -217,6 +217,13 @@ test("(a) prompt section injected in strict and absent in off", async () => {
 	assert.match(section, /accept\/rework\/escalate/i);
 	assert.match(section, /never self-certify/i);
 	assert.match(section, /re-plan/i);
+	assert.match(section, /planRequired:true/);
+	assert.match(section, /plan_approval_request/);
+	assert.match(section, /plan_approve.*plan_reject/i);
+	assert.match(section, /read-only until approved/i);
+	assert.match(section, /explicit registered assignees/i);
+	assert.match(section, /team_message/);
+	assert.match(section, /out-of-plan\/consequential side-effect/i);
 	assert.ok(section.split("\n").length <= 25, "prompt section must stay compact");
 
 	const off = makeExtension({ env: { PI_SWARM_GATE_MODE: "off" } });
@@ -270,6 +277,29 @@ function taskAssignResult({ taskId = "task-1", assignee = "worker" } = {}) {
 		content: [{ type: "text", text: `Assigned task #${taskId} to ${assignee}` }],
 		details: { action: "task_assign", teamId: "team-1", taskListId: "team-1", taskId, assignee },
 	};
+}
+
+let memberSpawnSeq = 0;
+
+function memberSpawnResult({ name = "worker", teamId = "team-1" } = {}) {
+	return {
+		content: [{ type: "text", text: `Spawned ${name}` }],
+		details: { action: "member_spawn", teamId, name, mode: "fresh", workspaceMode: "shared" },
+	};
+}
+
+function delegateInput(assignees = ["worker"], text = "fix failed test") {
+	return {
+		action: "delegate",
+		tasks: assignees.map((assignee, index) => ({ text: `${text} ${index + 1}`, assignee })),
+	};
+}
+
+async function spawnPlanRequiredWorker(ext, ctx, { name = "worker", toolCallId = `spawn-${++memberSpawnSeq}` } = {}) {
+	const input = { action: "member_spawn", name, planRequired: true };
+	const blocked = await ext.emit("tool_call", { toolName: "teams", toolCallId, input }, ctx);
+	assert.equal(blocked, undefined, `planRequired member_spawn must be allowed for ${name}`);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId, result: memberSpawnResult({ name }) }), ctx);
 }
 
 function transcriptWithToolResult() {
@@ -1261,6 +1291,11 @@ test("(s) teams strict requires triaged swarm_plan and waits one user feedback t
 	assert.ok(planTool, "swarm_plan must be registered");
 	assert.ok(ext.registeredTools.get("swarm_review"), "swarm_review must be registered");
 
+	await spawnPlanRequiredWorker(ext, ctx, { name: "worker", toolCallId: "sp-s" });
+	const trackingCtx = createCtx();
+	await ext.commands.get("swarm-gate").handler("", trackingCtx);
+	assert.match(trackingCtx.notifications.at(-1).message, /planRequiredWorkers=worker/);
+
 	const prePlanDelegate = await ext.emit("tool_call", { toolName: "teams", toolCallId: "d0", input: { action: "delegate" } }, ctx);
 	assert.equal(prePlanDelegate?.block, true);
 	assert.match(prePlanDelegate.reason, /call swarm_plan first/i);
@@ -1295,7 +1330,8 @@ test("(s) teams strict requires triaged swarm_plan and waits one user feedback t
 	const status = createCtx();
 	await ext.commands.get("swarm-gate").handler("", status);
 	assert.match(status.notifications.at(-1).message, /planned=true/, "plan survives the feedback user turn");
-	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d2", input: { action: "delegate" } }, ctx), undefined);
+	assert.match(status.notifications.at(-1).message, /planRequiredWorkers=worker/, "planRequired workers survive the feedback user turn");
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d2", input: delegateInput(["worker"]) }, ctx), undefined);
 	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "d2", result: delegateResult() }), ctx);
 	assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx), undefined);
 
@@ -1310,7 +1346,7 @@ test("(s) teams strict requires triaged swarm_plan and waits one user feedback t
 	assert.match(reblockedBash.reason, /pending user feedback\/approval/i);
 
 	await ext.emit("before_agent_start", promptEvent("user"), ctx);
-	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d4", input: { action: "delegate" } }, ctx), undefined);
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d4", input: delegateInput(["worker"]) }, ctx), undefined);
 
 	await ext.emit("before_agent_start", promptEvent("user"), ctx);
 	const resetBlock = await ext.emit("tool_call", { toolName: "teams", toolCallId: "d5", input: { action: "delegate" } }, ctx);
@@ -1324,9 +1360,10 @@ test("(t) team_done requires an accept swarm_review and new delegation resets re
 	await ext.emit("before_agent_start", promptEvent("user"), ctx);
 	const planTool = ext.registeredTools.get("swarm_plan");
 	const reviewTool = ext.registeredTools.get("swarm_review");
+	await spawnPlanRequiredWorker(ext, ctx, { name: "worker", toolCallId: "sp-t1" });
 	await planTool.execute("plan-1", TRIAGED_PLAN);
 	await ext.emit("before_agent_start", promptEvent("user"), ctx);
-	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d1", input: { action: "delegate" } }, ctx), undefined);
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d1", input: delegateInput(["worker"]) }, ctx), undefined);
 	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "d1", result: delegateResult() }), ctx);
 
 	const blocked = await ext.emit("tool_call", { toolName: "teams", toolCallId: "td1", input: { action: "team_done" } }, ctx);
@@ -1370,7 +1407,8 @@ test("(t) team_done requires an accept swarm_review and new delegation resets re
 	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "td4", input: { action: "team_done" } }, ctx), undefined);
 	assert.equal(await ext.emit("agent_before_settle", settleEvent(), ctx), undefined, "no review reminder after accept");
 
-	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d2", input: { action: "delegate" } }, ctx), undefined);
+	await spawnPlanRequiredWorker(ext, ctx, { name: "worker-2", toolCallId: "sp-t2" });
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d2", input: delegateInput(["worker-2"]) }, ctx), undefined);
 	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "d2", result: delegateResult({ taskId: "task-2", assignee: "worker-2" }) }), ctx);
 	const reblocked = await ext.emit("tool_call", { toolName: "teams", toolCallId: "td5", input: { action: "team_done" } }, ctx);
 	assert.equal(reblocked?.block, true, "new successful delegation resets review satisfaction");
@@ -1381,9 +1419,10 @@ test("(u) review settle reminder fires once per turn; warn/off/solo do not requi
 	const ctx = createCtx();
 	await ext.emit("before_agent_start", promptEvent("user"), ctx);
 	const planTool = ext.registeredTools.get("swarm_plan");
+	await spawnPlanRequiredWorker(ext, ctx, { name: "worker", toolCallId: "sp-u1" });
 	await planTool.execute("plan-1", TRIAGED_PLAN);
 	await ext.emit("before_agent_start", promptEvent("user"), ctx);
-	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d1", input: { action: "delegate" } }, ctx), undefined);
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d1", input: delegateInput(["worker"]) }, ctx), undefined);
 	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "d1", result: delegateResult() }), ctx);
 
 	const first = await ext.emit("agent_before_settle", settleEvent(), ctx);
@@ -1401,7 +1440,7 @@ test("(u) review settle reminder fires once per turn; warn/off/solo do not requi
 	await ext.emit("before_agent_start", promptEvent("user"), ctx);
 	await planTool.execute("plan-2", TRIAGED_PLAN);
 	await ext.emit("before_agent_start", promptEvent("user"), ctx);
-	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d2", input: { action: "delegate" } }, ctx), undefined);
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d2", input: delegateInput(["worker"]) }, ctx), undefined);
 	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "d2", result: delegateResult() }), ctx);
 	const again = await ext.emit("agent_before_settle", settleEvent(), ctx);
 	assert.ok(again?.entries.some((entry) => entry.customType === "swarm-workflow-review"), "new turn/delegation resets the review reminder");
@@ -1433,5 +1472,186 @@ test("(u) review settle reminder fires once per turn; warn/off/solo do not requi
 		assert.equal(soloPlan.details.pendingUserFeedback, false, "solo mode does not wait for a preview turn");
 		assert.equal(await solo.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, soloCtx), undefined);
 		assert.ok(solo.registeredTools.get("swarm_review"), "swarm_review is registered in solo mode too");
+	});
+});
+
+test("(v) strict member_spawn requires planRequired:true and only successful planRequired spawns are tracked", async () => {
+	const ext = makeExtension();
+	const ctx = createCtx();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+
+	const missing = await ext.emit("tool_call", { toolName: "teams", toolCallId: "ms1", input: { action: "member_spawn", name: "worker" } }, ctx);
+	assert.equal(missing?.block, true);
+	assert.match(missing.reason, /planRequired:true/);
+	assert.match(missing.reason, /teams\(\{action:"member_spawn", name:"\.\.\.", planRequired:true\}\)/);
+	assert.match(missing.reason, /read-only|plan_approval_request/i);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "ms1", result: memberSpawnResult({ name: "worker" }) }), ctx);
+
+	const falseInput = await ext.emit(
+		"tool_call",
+		{ toolName: "teams", toolCallId: "ms2", input: { action: "member_spawn", name: "worker", planRequired: false } },
+		ctx,
+	);
+	assert.equal(falseInput?.block, true);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "ms2", result: memberSpawnResult({ name: "worker" }) }), ctx);
+
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "ms3", input: { action: "member_spawn", name: "failed", planRequired: true } }, ctx);
+	await ext.emit(
+		"tool_execution_end",
+		toolEnd("teams", {
+			toolCallId: "ms3",
+			result: {
+				content: [{ type: "text", text: "Failed to spawn failed: boom" }],
+				details: { action: "member_spawn", teamId: "team-1", name: "failed", error: "boom" },
+			},
+		}),
+		ctx,
+	);
+
+	let status = createCtx();
+	await ext.commands.get("swarm-gate").handler("", status);
+	assert.match(status.notifications.at(-1).message, /planRequiredWorkers=none/);
+
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "ms4", input: { action: "member_spawn", name: "Worker A", planRequired: true } }, ctx);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "ms4", result: memberSpawnResult({ name: "Worker-A" }) }), ctx);
+	status = createCtx();
+	await ext.commands.get("swarm-gate").handler("", status);
+	assert.match(status.notifications.at(-1).message, /planRequiredWorkers=Worker-A/);
+
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	status = createCtx();
+	await ext.commands.get("swarm-gate").handler("", status);
+	assert.match(status.notifications.at(-1).message, /planRequiredWorkers=Worker-A/, "tracking survives user turns");
+	await ext.commands.get("swarm-gate").handler("off", ctx);
+	await ext.commands.get("swarm-gate").handler("strict", ctx);
+	status = createCtx();
+	await ext.commands.get("swarm-gate").handler("", status);
+	assert.match(status.notifications.at(-1).message, /planRequiredWorkers=none/, "off clears tracked workers");
+});
+
+test("(w) strict delegate requires explicit registered assignees and task_assign rejects untracked assignees", async () => {
+	const ext = makeExtension();
+	const ctx = createCtx();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	const planTool = ext.registeredTools.get("swarm_plan");
+	await planTool.execute("plan-w", TRIAGED_PLAN);
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+
+	for (const [label, input] of [
+		["missing tasks", { action: "delegate" }],
+		["empty tasks", { action: "delegate", tasks: [] }],
+		["no assignee", { action: "delegate", tasks: [{ text: "a" }] }],
+		["blank assignee", { action: "delegate", tasks: [{ text: "a", assignee: "  " }] }],
+		["unregistered", { action: "delegate", tasks: [{ text: "a", assignee: "ghost" }] }],
+	]) {
+		const blocked = await ext.emit("tool_call", { toolName: "teams", toolCallId: `del-${label}`, input }, ctx);
+		assert.equal(blocked?.block, true, `${label} blocked`);
+		assert.match(blocked.reason, /member_spawn/);
+		assert.match(blocked.reason, /planRequired:true/);
+		assert.match(blocked.reason, /explicit assignee/i);
+	}
+
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "np1", input: { action: "member_spawn", name: "plain", planRequired: false } }, ctx);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "np1", result: memberSpawnResult({ name: "plain" }) }), ctx);
+	const plainBlocked = await ext.emit(
+		"tool_call",
+		{ toolName: "teams", toolCallId: "del-plain", input: { action: "delegate", tasks: [{ text: "a", assignee: "plain" }] } },
+		ctx,
+	);
+	assert.equal(plainBlocked?.block, true, "non-planRequired spawn is not tracked");
+
+	const assignBlocked = await ext.emit(
+		"tool_call",
+		{ toolName: "teams", toolCallId: "ta1", input: { action: "task_assign", taskId: "1", assignee: "worker" } },
+		ctx,
+	);
+	assert.equal(assignBlocked?.block, true);
+	assert.match(assignBlocked.reason, /task_assign/);
+	assert.match(assignBlocked.reason, /planRequired:true/);
+
+	await spawnPlanRequiredWorker(ext, ctx, { name: "worker" });
+	const mixed = await ext.emit(
+		"tool_call",
+		{
+			toolName: "teams",
+			toolCallId: "del-mixed",
+			input: { action: "delegate", tasks: [{ text: "a", assignee: "worker" }, { text: "b", assignee: "ghost" }] },
+		},
+		ctx,
+	);
+	assert.equal(mixed?.block, true, "every task assignee must be registered");
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d-ok", input: delegateInput(["worker"]) }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "d-ok", result: delegateResult() }), ctx);
+	assert.equal(
+		await ext.emit("tool_call", { toolName: "teams", toolCallId: "ta-ok", input: { action: "task_assign", taskId: "task-1", assignee: " worker " } }, ctx),
+		undefined,
+	);
+});
+
+test("(x) strict concurrent member_spawn tracking is keyed by toolCallId", async () => {
+	const ext = makeExtension();
+	const ctx = createCtx();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+
+	assert.equal(
+		await ext.emit("tool_call", { toolName: "teams", toolCallId: "c1", input: { action: "member_spawn", name: "alpha", planRequired: true } }, ctx),
+		undefined,
+	);
+	assert.equal(
+		(await ext.emit("tool_call", { toolName: "teams", toolCallId: "c2", input: { action: "member_spawn", name: "beta", planRequired: false } }, ctx))?.block,
+		true,
+	);
+	assert.equal(
+		await ext.emit("tool_call", { toolName: "teams", toolCallId: "c3", input: { action: "member_spawn", name: "gamma", planRequired: true } }, ctx),
+		undefined,
+	);
+
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "c2", result: memberSpawnResult({ name: "beta" }) }), ctx);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "c1", isError: true, result: memberSpawnResult({ name: "alpha" }) }), ctx);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "c3", result: memberSpawnResult({ name: "gamma" }) }), ctx);
+	const status = createCtx();
+	await ext.commands.get("swarm-gate").handler("", status);
+	assert.match(status.notifications.at(-1).message, /planRequiredWorkers=gamma/);
+	assert.doesNotMatch(status.notifications.at(-1).message, /alpha|beta/);
+
+	const planTool = ext.registeredTools.get("swarm_plan");
+	await planTool.execute("plan-x", TRIAGED_PLAN);
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	for (const assignee of ["alpha", "beta"]) {
+		const blocked = await ext.emit(
+			"tool_call",
+			{ toolName: "teams", toolCallId: `cx-${assignee}`, input: { action: "delegate", tasks: [{ text: "t", assignee }] } },
+			ctx,
+		);
+		assert.equal(blocked?.block, true, `${assignee} not tracked`);
+	}
+	assert.equal(
+		await ext.emit("tool_call", { toolName: "teams", toolCallId: "cx-ok", input: { action: "delegate", tasks: [{ text: "t", assignee: "gamma" }] } }, ctx),
+		undefined,
+	);
+});
+
+test("(y) warn/off and solo modes do not require planRequired member_spawn or explicit assignees", async () => {
+	const warn = makeExtension({ env: { PI_SWARM_GATE_MODE: "warn" } });
+	const warnCtx = createCtx();
+	await warn.emit("before_agent_start", promptEvent("user"), warnCtx);
+	assert.equal(await warn.emit("tool_call", { toolName: "teams", toolCallId: "w1", input: { action: "member_spawn", name: "worker" } }, warnCtx), undefined);
+	assert.equal(await warn.emit("tool_call", { toolName: "teams", toolCallId: "w2", input: { action: "delegate", tasks: [{ text: "a" }] } }, warnCtx), undefined);
+	assert.equal(await warn.emit("tool_call", { toolName: "teams", toolCallId: "w3", input: { action: "task_assign", taskId: "1", assignee: "ghost" } }, warnCtx), undefined);
+
+	const off = makeExtension({ env: { PI_SWARM_GATE_MODE: "off" } });
+	const offCtx = createCtx();
+	await off.emit("before_agent_start", promptEvent("user"), offCtx);
+	assert.equal(await off.emit("tool_call", { toolName: "teams", toolCallId: "o1", input: { action: "member_spawn", name: "worker" } }, offCtx), undefined);
+	assert.equal(await off.emit("tool_call", { toolName: "teams", toolCallId: "o2", input: { action: "delegate", tasks: [{ text: "a" }] } }, offCtx), undefined);
+
+	await withEnv({ MULTICA_TASK_ID: "task-1" }, async () => {
+		const solo = makeExtension({ tools: SOLO_TOOLS });
+		const soloCtx = createCtx();
+		await solo.emit("before_agent_start", promptEvent("user"), soloCtx);
+		const plan = await solo.registeredTools.get("swarm_plan").execute("solo-plan", TRIAGED_PLAN);
+		assert.notEqual(plan.isError, true);
+		assert.equal(plan.details.pendingUserFeedback, false);
+		assert.equal(await solo.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, soloCtx), undefined);
 	});
 });
