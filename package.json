@@ -15,11 +15,18 @@
   "files": [
     "skills",
     "docs",
+    "extensions",
     "README.md",
     "LICENSE",
     "install.sh"
   ],
+  "scripts": {
+    "test": "node --test"
+  },
   "pi": {
+    "extensions": [
+      "./extensions/swarm-workflow.ts"
+    ],
     "skills": [
       "./skills"
     ]

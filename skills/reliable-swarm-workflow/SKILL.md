@@ -60,6 +60,15 @@ messaging, and lifecycle control. If the plugin is unavailable, use the same
 workflow with a single agent plus an independent reviewer/verifier, and state
 that limitation in the handoff report.
 
+This package also bundles an always-on Pi extension,
+`extensions/swarm-workflow.ts`, so the core workflow rules are injected into the
+system prompt without relying on skill auto-triggering. In `strict` mode (the
+default) it blocks `edit`/`write` until the lead delegates via a `teams` call
+(`delegate` or `task_assign`), reminds once if edits are not followed by a bash
+verification run, and resets per user turn. Modes are `strict`, `warn`, or `off`
+via `/swarm-gate <mode>`, environment (`PI_SWARM_GATE_MODE`,
+`PI_SWARM_DEFAULT_MODEL`), or `<agentDir>/swarm-workflow.json`.
+
 ## Workflow overview
 
 ```

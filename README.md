@@ -578,6 +578,26 @@ The plugin is optional. If it is unavailable or cannot be installed, keep the
 skill and use a single agent plus an independent reviewer/verifier instead;
 state that limitation in the handoff report.
 
+## Always-on swarm gate extension
+
+This package bundles `extensions/swarm-workflow.ts`, an always-on Pi extension
+that injects the mandatory swarm workflow rules into the system prompt and
+enforces the delegation gate without relying on skill auto-triggering.
+
+- `strict` (default): blocks `edit`/`write` until the lead delegates via a
+  `teams` call (`delegate` or `task_assign`) for the current user turn; reminds
+  once before settling if edits are not followed by a successful bash check.
+- `warn`: never blocks, still tracks delegation/edit state and reminds once.
+- `off`: disables the prompt section and all gate behavior.
+
+Change the session mode with `/swarm-gate` (status) or
+`/swarm-gate strict|warn|off`. Configuration precedence is session command >
+environment (`PI_SWARM_GATE_MODE`, `PI_SWARM_DEFAULT_MODEL`) > optional JSON
+file `<agentDir>/swarm-workflow.json` (`mode`, `defaultModel`) > default
+(`strict`, no default model). `<agentDir>` defaults to `~/.pi/agent` and honors
+`PI_CODING_AGENT_DIR`. The extension has no npm runtime dependencies; tests run
+with `npm test` (`node --test`).
+
 ## Using the skill
 
 Ask Pi to use the skill, or describe a multi-file/task-splitting/review/verified
