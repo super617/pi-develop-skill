@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -22,6 +22,14 @@ const REANCHOR_TEXT =
 	"update the plan/split and plan/contract baseline and task list, delegate the next unit to a sub-agent via the `teams` tool, " +
 	"and keep the lead role for review, consensus, functional/stress tests, and verification. " +
 	"In strict mode edit/write and pre-delegation bash/codemode are blocked; delegate instead, or ask the user before using /swarm-gate warn|off.";
+const REANCHOR_SOLO_TEXT =
+	"Swarm workflow re-anchor (multica solo): re-evaluate the remaining work against the user request, update your swarm_plan " +
+	"if needed, and continue executing solo with real verification commands. Report verified vs unverified; never claim unmeasured results.";
+const MULTICA_ENV_MARKERS = ["MULTICA_TASK_ID", "MULTICA_AGENT_ID", "MULTICA_CLI_PATH", "MULTICA_TASK_ENV_FILE"];
+const MULTICA_PROMPT_RE = /local coding agent for a Multica workspace/i;
+const MULTICA_BOOTSTRAP_RE =
+	/^\s*(?:multica|"\$(?:\{MULTICA_CLI_PATH\}|MULTICA_CLI_PATH)"|\$(?:\{MULTICA_CLI_PATH\}|MULTICA_CLI_PATH))\s+issue\s+(?:get|list|children|runs|run-messages|timeline|comment\s+(?:list|--help)|--help)(?:\s|$)/;
+const MULTICA_BOOTSTRAP_UNSAFE_RE = /[;&|`<>]|\$\(|[\r\n\u0000-\u001f]/;
 
 function parseInterval(value: unknown): number | undefined {
 	const num = typeof value === "string" ? Number(value.trim()) : typeof value === "number" ? value : NaN;
@@ -100,6 +108,63 @@ function buildPromptSection(defaultModel?: string): string {
 		"   Report verified vs unverified items and the models used; never claim unmeasured results.",
 		"10. If the `teams` tool is absent from the available tools, tell the user delegation is unavailable instead of doing the work yourself.",
 	].join("\n");
+}
+
+function buildSoloPromptSection(defaultModel?: string): string {
+	const lines = [
+		"## Swarm workflow (mandatory, always on — multica solo mode)",
+		"This run is a Multica workspace without the `teams` tool: no sub-agents are available. Do the work yourself after planning.",
+		"1. Before any edit/write/codemode or non-bootstrap bash, decompose the task by calling `swarm_plan` with a non-empty goal, steps, and acceptance checks (optional non-goals).",
+		"   Read-only multica issue inspection commands (`multica issue get`, `comment list`, `children`, `runs`, `timeline`, etc.) are allowed before planning; all other bash and edit/write/codemode are blocked until `swarm_plan` succeeds.",
+		"2. Keep the plan grounded in the issue and repository; read files before writing.",
+		"3. Execute the plan solo with real commands; verify with functional, stress, and regression checks you run yourself.",
+		"4. Report verified vs unverified items and any limits; never claim unmeasured results.",
+		"5. Do not create child issues just to satisfy this workflow; follow multica-platform skill rules if applicable and split only when its sub-issue criteria are met.",
+	];
+	if (defaultModel) lines.push(`6. Default model hint: use \`${defaultModel}\` unless the user specifies another.`);
+	lines.push("Use /swarm-gate warn|off only if the user explicitly asks to override.");
+	return lines.join("\n");
+}
+
+function multicaCwd(event: any, ctx: any): string {
+	const fromEvent = event?.systemPromptOptions?.cwd;
+	if (typeof fromEvent === "string" && fromEvent) return fromEvent;
+	if (typeof ctx?.cwd === "string" && ctx.cwd) return ctx.cwd;
+	return process.cwd();
+}
+
+function hasMulticaMarkers(cwd: string, promptText?: string): boolean {
+	for (const key of MULTICA_ENV_MARKERS) {
+		const value = process.env[key];
+		if (typeof value === "string" && value.trim().length > 0) return true;
+	}
+	if (typeof promptText === "string" && MULTICA_PROMPT_RE.test(promptText)) return true;
+	try {
+		if (existsSync(join(cwd, ".multica", "daemon_task_context.json"))) return true;
+		const agentsPath = join(cwd, "AGENTS.md");
+		if (existsSync(agentsPath) && readFileSync(agentsPath, "utf8").includes("MULTICA-RUNTIME")) return true;
+	} catch {
+		// Ignore unreadable marker files.
+	}
+	return false;
+}
+
+function isBootstrapMulticaCommand(input: unknown): boolean {
+	const command =
+		typeof (input as any)?.command === "string" ? ((input as any).command as string).trim() : "";
+	if (!command) return false;
+	if (MULTICA_BOOTSTRAP_UNSAFE_RE.test(command)) return false;
+	return MULTICA_BOOTSTRAP_RE.test(command);
+}
+
+function normalizeNonEmptyList(value: unknown): string[] | undefined {
+	if (!Array.isArray(value) || value.length < 1) return undefined;
+	const out: string[] = [];
+	for (const item of value) {
+		if (typeof item !== "string" || !item.trim()) return undefined;
+		out.push(item.trim());
+	}
+	return out;
 }
 
 function notify(ctx: any, message: string, level: "info" | "warning" = "info"): void {
@@ -215,6 +280,8 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 	const reanchorInterval = config.reanchorInterval;
 
 	let sessionMode: GateMode | undefined;
+	let multicaDetected = false;
+	let planned = false;
 	let delegated = false;
 	let edited = false;
 	let editedSinceVerify = false;
@@ -243,7 +310,17 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 		}
 	}
 
+	function multicaActive(event?: any, ctx?: any): boolean {
+		if (multicaDetected) return true;
+		return hasMulticaMarkers(multicaCwd(event, ctx));
+	}
+
+	function soloMode(ctx?: any): boolean {
+		return effectiveMode() === "strict" && multicaActive(undefined, ctx) && !teamsAvailable();
+	}
+
 	function resetTurnState(): void {
+		planned = false;
 		delegated = false;
 		edited = false;
 		editedSinceVerify = false;
@@ -256,13 +333,82 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 		pendingEdits.clear();
 	}
 
-	pi.on("before_agent_start", (event: any, _ctx: any) => {
+	if (typeof pi.registerTool === "function") {
+		pi.registerTool({
+			name: "swarm_plan",
+			label: "Swarm Plan",
+			description: "Record a decomposed task plan (goal, steps, acceptance checks) before acting in multica solo mode.",
+			promptSnippet: "Record the decomposed task plan before edits or non-bootstrap commands (multica solo mode)",
+			parameters: {
+				type: "object",
+				properties: {
+					goal: { type: "string", minLength: 1 },
+					steps: { type: "array", items: { type: "string" }, minItems: 1 },
+					acceptance: { type: "array", items: { type: "string" }, minItems: 1 },
+					nonGoals: {
+						anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+					},
+				},
+				required: ["goal", "steps", "acceptance"],
+				additionalProperties: false,
+			} as any,
+			async execute(_toolCallId: string, params: any) {
+				const goal = typeof params?.goal === "string" ? params.goal.trim() : "";
+				const steps = normalizeNonEmptyList(params?.steps);
+				const acceptance = normalizeNonEmptyList(params?.acceptance);
+				let nonGoals: string[] = [];
+				const rawNonGoals = params?.nonGoals;
+				if (rawNonGoals !== undefined && rawNonGoals !== null) {
+					if (typeof rawNonGoals === "string") {
+						if (!rawNonGoals.trim()) {
+							return { isError: true, content: [{ type: "text", text: "Invalid swarm_plan: nonGoals string must be non-empty." }] };
+						}
+						nonGoals = [rawNonGoals.trim()];
+					} else if (Array.isArray(rawNonGoals)) {
+						for (const item of rawNonGoals) {
+							if (typeof item !== "string" || !item.trim()) {
+								return { isError: true, content: [{ type: "text", text: "Invalid swarm_plan: nonGoals entries must be non-empty strings." }] };
+							}
+							nonGoals.push(item.trim());
+						}
+					} else {
+						return { isError: true, content: [{ type: "text", text: "Invalid swarm_plan: nonGoals must be a string or array of strings." }] };
+					}
+				}
+				if (!goal) {
+					return { isError: true, content: [{ type: "text", text: "Invalid swarm_plan: goal is required and must be non-empty." }] };
+				}
+				if (!steps) {
+					return { isError: true, content: [{ type: "text", text: "Invalid swarm_plan: steps must be a non-empty array of non-empty strings." }] };
+				}
+				if (!acceptance) {
+					return { isError: true, content: [{ type: "text", text: "Invalid swarm_plan: acceptance must be a non-empty array of non-empty strings." }] };
+				}
+				planned = true;
+				const lines = [
+					`Plan recorded (${steps.length} step(s), ${acceptance.length} acceptance check(s)).`,
+					`Goal: ${goal}`,
+					...(nonGoals.length ? [`Non-goals: ${nonGoals.join("; ")}`] : []),
+					`Steps: ${steps.join(" | ")}`,
+					`Acceptance: ${acceptance.join(" | ")}`,
+				];
+				return {
+					content: [{ type: "text", text: lines.join("\n") }],
+					details: { planned: true, goal, steps, acceptance, nonGoals },
+				};
+			},
+		});
+	}
+
+	pi.on("before_agent_start", (event: any, ctx: any) => {
 		const mode = effectiveMode();
+		if (hasMulticaMarkers(multicaCwd(event, ctx), event?.prompt)) multicaDetected = true;
+		const solo = soloMode(ctx);
 		const sections = event?.systemPromptOptions?.sections;
 		if (mode === "off") {
 			if (sections) delete sections.swarm_workflow;
 		} else if (sections) {
-			sections.swarm_workflow = buildPromptSection(defaultModel);
+			sections.swarm_workflow = solo ? buildSoloPromptSection(defaultModel) : buildPromptSection(defaultModel);
 		}
 		if (event?.messageType === "user") {
 			resetTurnState();
@@ -286,6 +432,15 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 			"bash/codemode and external writes are not covered by this gate; it is a workflow guard, not a sandbox or security boundary.";
 		if (mode === "strict") {
 			const missingTeams = !teamsAvailable();
+			if (missingTeams && multicaActive(undefined, ctx)) {
+				if (planned) return undefined;
+				if (toolName === "bash" && isBootstrapMulticaCommand(event?.input)) return undefined;
+				const action = toolName === "bash" ? "bash" : toolName === "codemode" ? "codemode" : "edit/write";
+				return {
+					block: true,
+					reason: `Swarm gate (strict, multica solo): ${action} is blocked before planning. call swarm_plan first with goal, steps and acceptance checks; before planning only read-only multica issue inspection bash is allowed. No sub-agents are available, so after swarm_plan execute and verify solo. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks to override.`,
+				};
+			}
 			if (missingTeams) {
 				return {
 					block: true,
@@ -370,7 +525,7 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 		return undefined;
 	});
 
-	pi.on("context", (event: any) => {
+	pi.on("context", (event: any, ctx: any) => {
 		if (effectiveMode() === "off" || !reanchorPending) return undefined;
 		const messages = Array.isArray(event?.messages) ? event.messages : [];
 		if (hasUnresolvedToolCalls(messages)) return undefined;
@@ -381,7 +536,7 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 				...messages,
 				{
 					role: "user",
-					content: [{ type: "text", text: REANCHOR_TEXT }],
+					content: [{ type: "text", text: soloMode(ctx) ? REANCHOR_SOLO_TEXT : REANCHOR_TEXT }],
 					timestamp: Date.now(),
 				},
 			],
@@ -397,10 +552,13 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 			additions.push({
 				type: "custom_message",
 				customType: "swarm-workflow-gate",
-				content:
-					"Swarm gate reminder: an edit/write happened this turn and no bash verification ran after the last edit. " +
-					"Review the full diff, have a separate sub-agent run functional and stress tests, check regression tests, " +
-					"and report what was verified vs what remains unverified before finishing.",
+				content: soloMode(ctx)
+					? "Swarm gate reminder (multica solo): an edit/write happened this turn and no bash verification ran after the last edit. " +
+						"Review the full diff, run functional, stress and regression tests yourself, " +
+						"and report what was verified vs what remains unverified before finishing."
+					: "Swarm gate reminder: an edit/write happened this turn and no bash verification ran after the last edit. " +
+						"Review the full diff, have a separate sub-agent run functional and stress tests, check regression tests, " +
+						"and report what was verified vs what remains unverified before finishing.",
 				display: false,
 			});
 		}
@@ -441,6 +599,9 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 						`delegated=${delegated}`,
 						`edited=${edited}`,
 						`teamsAvailable=${teamsAvailable()}`,
+						`multica=${multicaActive()}`,
+						`solo=${soloMode()}`,
+						`planned=${planned}`,
 						`nonTeamCalls=${nonTeamCalls}`,
 						`reanchorEvery=${reanchorInterval}`,
 						`defaultModel=${defaultModel ?? "none"}`,
@@ -455,6 +616,7 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 			sessionMode = requested;
 			if (requested === "off") {
 				pendingEdits.clear();
+				planned = false;
 				edited = false;
 				editedSinceVerify = false;
 				reminded = false;

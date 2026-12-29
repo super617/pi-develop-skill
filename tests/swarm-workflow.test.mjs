@@ -15,10 +15,34 @@ const ENV_KEYS = [
 	"PI_SWARM_REANCHOR_INTERVAL",
 	"PI_SWARM_REANCHOR_EVERY",
 ];
+const MULTICA_ENV_KEYS = [
+	"MULTICA_TASK_ID",
+	"MULTICA_AGENT_ID",
+	"MULTICA_CLI_PATH",
+	"MULTICA_TASK_ENV_FILE",
+];
+for (const key of MULTICA_ENV_KEYS) delete process.env[key];
+
+async function withEnv(values, fn) {
+	const saved = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));
+	for (const [key, value] of Object.entries(values)) {
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
+	try {
+		return await fn();
+	} finally {
+		for (const key of Object.keys(values)) {
+			if (saved[key] === undefined) delete process.env[key];
+			else process.env[key] = saved[key];
+		}
+	}
+}
 
 function createFakePi(toolNames = ["read", "bash", "edit", "write", "teams"], activeToolNames = toolNames) {
 	const handlers = new Map();
 	const commands = new Map();
+	const registeredTools = new Map();
 	const pi = {
 		on(event, handler) {
 			if (!handlers.has(event)) handlers.set(event, []);
@@ -27,6 +51,9 @@ function createFakePi(toolNames = ["read", "bash", "edit", "write", "teams"], ac
 		},
 		registerCommand(name, options) {
 			commands.set(name, options);
+		},
+		registerTool(definition) {
+			registeredTools.set(definition.name, definition);
 		},
 		getAllTools() {
 			return toolNames.map((name) => ({ name }));
@@ -39,6 +66,7 @@ function createFakePi(toolNames = ["read", "bash", "edit", "write", "teams"], ac
 		pi,
 		handlers,
 		commands,
+		registeredTools,
 		async emit(event, eventObj, ctx) {
 			const list = handlers.get(event) ?? [];
 			let result;
@@ -960,4 +988,215 @@ test("(o) settle reminder closes online teammates and unfinished tasks", async (
 		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+const SOLO_TOOLS = ["read", "bash", "edit", "write", "codemode"];
+
+test("(p) multica detection markers and solo prompt injection", async () => {
+	await withEnv({ MULTICA_TASK_ID: "task-1" }, async () => {
+		const ext = makeExtension({ tools: SOLO_TOOLS });
+		const ctx = createCtx();
+		const event = promptEvent("user");
+		await ext.emit("before_agent_start", event, ctx);
+		const section = event.systemPromptOptions.sections.swarm_workflow;
+		assert.equal(typeof section, "string");
+		assert.match(section, /multica solo mode/i);
+		assert.match(section, /swarm_plan/);
+		assert.match(section, /no sub-agents/i);
+		assert.match(section, /Do the work yourself/i);
+		assert.match(section, /verify with functional/i);
+		assert.match(section, /verified vs unverified/i);
+		assert.match(section, /child issues/i);
+		assert.ok(section.split("\n").length <= 25, "solo prompt section must stay compact");
+		const blocked = await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx);
+		assert.equal(blocked?.block, true);
+		assert.match(blocked.reason, /call swarm_plan first/);
+	});
+
+	const cwd = mkdtempSync(join(tmpdir(), "multica-cwd-"));
+	try {
+		mkdirSync(join(cwd, ".multica"), { recursive: true });
+		writeFileSync(
+			join(cwd, ".multica", "daemon_task_context.json"),
+			JSON.stringify({ managed_by: "multica-daemon-task", agent_id: "a1", issue_id: "i1" }),
+		);
+		const ext = makeExtension({ tools: SOLO_TOOLS });
+		const ctx = createCtx();
+		const event = promptEvent("user");
+		event.systemPromptOptions.cwd = cwd;
+		await ext.emit("before_agent_start", event, ctx);
+		assert.match(event.systemPromptOptions.sections.swarm_workflow, /multica solo mode/i);
+		const blocked = await ext.emit("tool_call", { toolName: "bash", input: { command: "echo hi" } }, ctx);
+		assert.equal(blocked?.block, true);
+		assert.match(blocked.reason, /call swarm_plan first/);
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+
+	const agentsCwd = mkdtempSync(join(tmpdir(), "multica-agents-"));
+	try {
+		writeFileSync(join(agentsCwd, "AGENTS.md"), "<!-- BEGIN MULTICA-RUNTIME (auto-managed) -->\n");
+		const ext = makeExtension({ tools: SOLO_TOOLS });
+		const ctx = createCtx();
+		const event = promptEvent("user");
+		event.systemPromptOptions.cwd = agentsCwd;
+		await ext.emit("before_agent_start", event, ctx);
+		assert.match(event.systemPromptOptions.sections.swarm_workflow, /multica solo mode/i);
+	} finally {
+		rmSync(agentsCwd, { recursive: true, force: true });
+	}
+
+	await withEnv({ MULTICA_TASK_ID: undefined, MULTICA_AGENT_ID: undefined, MULTICA_CLI_PATH: undefined, MULTICA_TASK_ENV_FILE: undefined }, async () => {
+		const ext = makeExtension({ tools: SOLO_TOOLS });
+		const ctx = createCtx();
+		const event = promptEvent("user");
+		event.prompt = "You are running as a local coding agent for a Multica workspace. Your assigned issue ID is: i1.";
+		await ext.emit("before_agent_start", event, ctx);
+		assert.match(event.systemPromptOptions.sections.swarm_workflow, /multica solo mode/i);
+		const statusCtx = createCtx();
+		await ext.commands.get("swarm-gate").handler("", statusCtx);
+		assert.match(statusCtx.notifications.at(-1).message, /multica=true/);
+		assert.match(statusCtx.notifications.at(-1).message, /solo=true/);
+		const blocked = await ext.emit("tool_call", { toolName: "bash", input: { command: "ls" } }, ctx);
+		assert.equal(blocked?.block, true);
+
+		const handlers = new Map();
+		const legacyPi = {
+			on(event, handler) {
+				if (!handlers.has(event)) handlers.set(event, []);
+				handlers.get(event).push(handler);
+				return () => {};
+			},
+			registerCommand() {},
+			getAllTools() {
+				return [];
+			},
+			getActiveTools() {
+				return [];
+			},
+		};
+		assert.doesNotThrow(() => swarmWorkflowExtension(legacyPi), "registerTool guard must tolerate fakes without it");
+	});
+});
+
+test("(q) multica solo gate: bootstrap bash allowed, pre-plan blocked, swarm_plan unlocks, turn reset relocks", async () => {
+	await withEnv({ MULTICA_TASK_ID: "task-1" }, async () => {
+		const ext = makeExtension({ tools: SOLO_TOOLS });
+		const ctx = createCtx();
+		await ext.emit("before_agent_start", promptEvent("user"), ctx);
+		assert.equal(await ext.emit("tool_call", { toolName: "read", input: { path: "README.md" } }, ctx), undefined);
+		for (const command of [
+			"multica issue get ISSUE-1",
+			"multica issue comment list ISSUE-1 --roots-only --summary --compact --output json",
+			'"$MULTICA_CLI_PATH" issue get ISSUE-1',
+			"${MULTICA_CLI_PATH} issue comment --help",
+			"multica issue children ISSUE-1 --output json",
+			"multica issue runs ISSUE-1 --output json",
+			"multica issue run-messages ISSUE-1 --output json",
+			"multica issue timeline ISSUE-1 --output json",
+			"multica issue list --output json",
+		]) {
+			assert.equal(
+				await ext.emit("tool_call", { toolName: "bash", input: { command } }, ctx),
+				undefined,
+				`bootstrap command allowed: ${command}`,
+			);
+		}
+		for (const command of [
+			"npm test",
+			"multica issue create --title x",
+			"multica issue get ISSUE-1 && rm -rf /tmp/x",
+			"multica issue get ISSUE-1; echo bad",
+			"multica issue get ISSUE-1 | cat",
+			"multica issue get X\nrm -rf /tmp/x",
+			"multica issue get X\r\nrm -rf /tmp/x",
+			"multica issue get X # hi\nls",
+		]) {
+			const blocked = await ext.emit("tool_call", { toolName: "bash", input: { command } }, ctx);
+			assert.equal(blocked?.block, true, `blocked before plan: ${command}`);
+			assert.match(blocked.reason, /call swarm_plan first/);
+		}
+		for (const toolName of ["edit", "write", "codemode"]) {
+			const blocked = await ext.emit("tool_call", { toolName, input: { path: "a.ts" } }, ctx);
+			assert.equal(blocked?.block, true, `${toolName} blocked before plan`);
+			assert.match(blocked.reason, /call swarm_plan first/);
+			assert.match(blocked.reason, /multica solo/i);
+		}
+		assert.equal(await ext.emit("tool_call", { toolName: "swarm_plan", input: {} }, ctx), undefined);
+		const tool = ext.registeredTools.get("swarm_plan");
+		assert.ok(tool, "swarm_plan tool must be registered");
+		const invalidSteps = await tool.execute("p1", { goal: "do it", steps: [], acceptance: ["npm test"] });
+		assert.equal(invalidSteps.isError, true);
+		assert.equal((await ext.emit("tool_call", { toolName: "edit", input: {} }, ctx))?.block, true, "invalid plan must not unlock");
+		const invalidGoal = await tool.execute("p2", { goal: "  ", steps: ["one"], acceptance: ["npm test"] });
+		assert.equal(invalidGoal.isError, true);
+		const valid = await tool.execute(
+			"p3",
+			{ goal: "fix issue", steps: ["read issue", "patch code"], acceptance: ["npm test passes"], nonGoals: "no refactor" },
+		);
+		assert.notEqual(valid.isError, true);
+		assert.match(valid.content[0].text, /Goal: fix issue/);
+		assert.match(valid.content[0].text, /Acceptance:/);
+		assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx), undefined);
+		assert.equal(await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx), undefined);
+		assert.equal(await ext.emit("tool_call", { toolName: "write", input: { path: "b.ts" } }, ctx), undefined);
+		assert.equal(await ext.emit("tool_call", { toolName: "codemode", input: {} }, ctx), undefined);
+		const statusCtx = createCtx();
+		await ext.commands.get("swarm-gate").handler("", statusCtx);
+		assert.match(statusCtx.notifications.at(-1).message, /planned=true/);
+		await ext.emit("before_agent_start", promptEvent("user"), ctx);
+		const relocked = await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx);
+		assert.equal(relocked?.block, true, "new user turn re-locks");
+		assert.match(relocked.reason, /call swarm_plan first/);
+		const bashRelocked = await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx);
+		assert.equal(bashRelocked?.block, true);
+	});
+});
+
+test("(r) multica adaptation preserves non-multica, teams-present, warn and off behavior", async () => {
+	const plain = makeExtension({ tools: SOLO_TOOLS });
+	const plainCtx = createCtx();
+	const plainEvent = promptEvent("user");
+	await plain.emit("before_agent_start", plainEvent, plainCtx);
+	const plainSection = plainEvent.systemPromptOptions.sections.swarm_workflow;
+	assert.match(plainSection, /If the `teams` tool is absent/);
+	assert.doesNotMatch(plainSection, /multica solo/i);
+	const plainBlocked = await plain.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, plainCtx);
+	assert.equal(plainBlocked?.block, true);
+	assert.match(plainBlocked.reason, /delegation is unavailable/i);
+	assert.doesNotMatch(plainBlocked.reason, /call swarm_plan first/);
+
+	await withEnv({ MULTICA_TASK_ID: "task-1" }, async () => {
+		const teamsExt = makeExtension({ tools: [...SOLO_TOOLS, "teams"] });
+		const teamsCtx = createCtx();
+		const teamsEvent = promptEvent("user");
+		await teamsExt.emit("before_agent_start", teamsEvent, teamsCtx);
+		const teamsSection = teamsEvent.systemPromptOptions.sections.swarm_workflow;
+		assert.match(teamsSection, /Iron rule/);
+		assert.doesNotMatch(teamsSection, /multica solo/i);
+		const editBlocked = await teamsExt.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, teamsCtx);
+		assert.equal(editBlocked?.block, true);
+		assert.match(editBlocked.reason, /at all times/i);
+		assert.doesNotMatch(editBlocked.reason, /swarm_plan/);
+		const bashBlocked = await teamsExt.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, teamsCtx);
+		assert.equal(bashBlocked?.block, true);
+		assert.match(bashBlocked.reason, /delegate\/task_assign/);
+
+		const warn = makeExtension({ env: { PI_SWARM_GATE_MODE: "warn" }, tools: SOLO_TOOLS });
+		const warnCtx = createCtx();
+		const warnEvent = promptEvent("user");
+		await warn.emit("before_agent_start", warnEvent, warnCtx);
+		assert.match(warnEvent.systemPromptOptions.sections.swarm_workflow, /Iron rule/);
+		assert.doesNotMatch(warnEvent.systemPromptOptions.sections.swarm_workflow, /multica solo/i);
+		assert.equal(await warn.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, warnCtx), undefined);
+		assert.equal(await warn.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, warnCtx), undefined);
+
+		const off = makeExtension({ env: { PI_SWARM_GATE_MODE: "off" }, tools: SOLO_TOOLS });
+		const offCtx = createCtx();
+		const offEvent = promptEvent("user");
+		await off.emit("before_agent_start", offEvent, offCtx);
+		assert.equal("swarm_workflow" in offEvent.systemPromptOptions.sections, false);
+		assert.equal(await off.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, offCtx), undefined);
+		assert.equal(await off.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, offCtx), undefined);
+	});
 });

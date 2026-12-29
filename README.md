@@ -796,6 +796,28 @@ imports only host types and Node builtins. The companion plugin is a separate
 Pi package installed by `install.sh` or `pi install npm:@tmustier/pi-agent-teams`;
 tests run with `npm test` (`node --test`).
 
+### Multica solo mode
+
+When the session looks like a Multica workspace agent — any of
+`MULTICA_TASK_ID`, `MULTICA_AGENT_ID`, `MULTICA_CLI_PATH`,
+`MULTICA_TASK_ENV_FILE` set, `.multica/daemon_task_context.json` in the run
+cwd, `MULTICA-RUNTIME` in the workdir `AGENTS.md`, or a prompt matching
+`local coding agent for a Multica workspace` — and the `teams` tool is
+unavailable, `strict` mode switches to solo instead of dead-blocking:
+
+- The prompt section becomes a solo variant: no sub-agents, do the work
+yourself after planning, verify with real commands, report verified vs
+unverified, and do not create child issues just to satisfy the workflow.
+- A `swarm_plan` tool is registered with required `goal`, `steps`, and
+`acceptance` (optional `nonGoals`). In strict mode `read` and read-only
+Multica issue inspection bash (`multica issue get|comment list|children|runs|
+run-messages|timeline|list`, including `$MULTICA_CLI_PATH`) are allowed
+before planning; `edit`/`write`/`codemode` and other bash are blocked with a
+`call swarm_plan first` reason. A valid `swarm_plan` call unlocks the turn;
+an invalid call does not, and a new user turn re-locks.
+- When `teams` is available, or outside Multica, the existing strict prompt
+and gate are unchanged. `warn` and `off` are unchanged.
+
 ## Using the skill
 
 Ask Pi to use the skill, or describe a multi-file/task-splitting/review/verified

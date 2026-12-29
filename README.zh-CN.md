@@ -750,6 +750,26 @@ sh install.sh
 `pi install npm:@tmustier/pi-agent-teams` 安装；测试通过 `npm test`
 （`node --test`）运行。
 
+### Multica 单人模式
+
+当会话看起来是 Multica 工作区 agent —— 设置了 `MULTICA_TASK_ID`、
+`MULTICA_AGENT_ID`、`MULTICA_CLI_PATH` 或 `MULTICA_TASK_ENV_FILE`，运行目录
+存在 `.multica/daemon_task_context.json`，工作目录 `AGENTS.md` 含
+`MULTICA-RUNTIME`，或提示词匹配 `local coding agent for a Multica workspace`
+—— 且 `teams` 工具不可用时，`strict` 模式会切换为单人模式，而不是直接
+卡死：
+
+- 提示段改为单人版本：不使用子 agent，规划后自己执行工作，用真实命令验证，
+报告已验证与未验证项，不要仅为满足流程而创建子 issue。
+- 注册 `swarm_plan` 工具，要求非空 `goal`、`steps`、`acceptance`（可选
+`nonGoals`）。在 strict 模式下，规划前允许 `read` 以及只读 Multica issue
+查询 bash（`multica issue get|comment list|children|runs|run-messages|
+timeline|list`，含 `$MULTICA_CLI_PATH`）；`edit`/`write`/`codemode` 和其他
+bash 会被阻止并给出 `call swarm_plan first` 原因。有效的 `swarm_plan` 调用
+会解锁当前轮次；无效调用不解锁，新的用户轮次会重新上锁。
+- 当 `teams` 可用或不在 Multica 中时，原有 strict 提示和门禁保持不变。
+`warn` 和 `off` 模式不变。
+
 ## 使用技能
 
 请 Pi 使用该技能，或描述多文件/任务拆分/评审/已验证
