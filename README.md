@@ -26,9 +26,8 @@ within constraints. Engineers retain goal setting, risk judgment, and final
 accountability.
 
 The workflow is domain-agnostic. Embedded debugging examples (board caveats,
-known pitfalls, dmesg/register/waveform criteria, rollback steps) come from
-firmware work such as the QCS6490 / Quectel Pi H1 Debian SDK and do not imply
-exclusive support.
+known pitfalls, dmesg/register/waveform criteria, rollback steps) are
+illustrations only and do not imply support for any specific platform.
 
 Four principles:
 
@@ -371,11 +370,11 @@ flowchart TD
   T1 -- "Trivial docs, single line, mechanical bounded edits or tests" --> L1["Low-cost fast worker"]
   T1 -- "Bounded implementation, refactor, tests, focused investigation" --> M1["Mid-tier worker"]
   T1 -- "Bulk read-only recon, log extraction, summarization" --> L2["Low-cost fast worker as read-only analyst"]
-  T1 -- "Contract or architecture design, ambiguous root cause, security or concurrency, failed-fix diagnosis, conflict adjudication, high-risk acceptance" --> H1["Strongest reasoning model as lead, reviewer, or verifier"]
+  T1 -- "Contract or architecture design, ambiguous root cause, security or concurrency, failed-fix diagnosis, conflict adjudication, high-risk acceptance" --> STRONG["Strongest reasoning model as lead, reviewer, or verifier"]
   L1 --> V1["Verification: deterministic checks or lead spot check"]
   M1 --> V2["Verification: targeted tests plus independent review"]
   L2 --> V3["Verification: lead or verifier checks raw evidence"]
-  H1 --> V4["Verification: fresh-context independent review plus reproducible checks"]
+  STRONG --> V4["Verification: fresh-context independent review plus reproducible checks"]
   V1 --> E{"Escalation trigger?"}
   V2 --> E
   V3 --> E
