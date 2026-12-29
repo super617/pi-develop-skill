@@ -766,10 +766,13 @@ skill auto-triggering. It is a tool-call gate and reminder, not a sandbox or a
 mechanical proof of compliance.
 
 - `strict` (default): blocks the lead's `edit`/`write` tool calls throughout the
-  task, not just before delegation. It also blocks `bash` and `codemode` until
-  the current user turn records a successful `delegate`/`task_assign` via
-  `teams`, so the lead must first evaluate/split and delegate substantive work
-  (including investigations/tests/verification) after read-only planning. Before
+  task, not just before delegation. It also counts substantive execution
+  (`bash`/`codemode`/`ctx_execute`/`ctx_batch`): before the first successful
+  `delegate`/`task_assign` via `teams` in the current user turn it allows at
+  most `preDelegateBudget` calls (default 3; `0` restores the immediate block),
+  then blocks further substantive calls so the lead delegates or explains to
+  the user. The lead coordinates rather than implements and reports progress
+  milestones (verified / unverified / next step). Before
   delegating, the lead must call `swarm_plan` with a required severity triage
   (`trivial`/`small`/`medium`/`large`), triage rationale, restated task summary,
   goal, steps and acceptance checks. After a successful plan the plan preview
@@ -807,6 +810,15 @@ against the user request, update the plan/task list, and delegate the next step
 instead of editing as lead. Set the interval with `PI_SWARM_REANCHOR_INTERVAL`
 or `reanchorInterval` in `<agentDir>/swarm-workflow.json`.
 
+Substantive calls are also counted per user turn (reset on a new user turn and
+on successful delegation). At `progressInterval` (default 10) the extension
+injects a concise progress-summary reminder; `progressGrace` (default 3) more
+calls are allowed, then the next substantive call is hard-blocked in
+interactive strict mode until the lead reports to the user. Set
+`PI_SWARM_PROGRESS_INTERVAL` / `progressInterval` to `0` to disable, and
+`PI_SWARM_PROGRESS_GRACE` / `progressGrace` to tune the grace calls. Solo/Multica
+and warn modes only remind, never hard-block.
+
 Before settling, the extension also reads the current session's team state
 from `<agentDir>/teams/<sessionId>`. If any teammate is still online or any
 task is pending/in-progress, it appends one reminder to verify `member_status`
@@ -817,9 +829,12 @@ sub-agents. `/team cleanup` is only for removing the team directory/worktrees.
 Change the session mode with `/swarm-gate` (status) or
 `/swarm-gate strict|warn|off`. Configuration precedence is session command >
 environment (`PI_SWARM_GATE_MODE`, `PI_SWARM_DEFAULT_MODEL`,
-`PI_SWARM_REANCHOR_INTERVAL`) > optional JSON file
-`<agentDir>/swarm-workflow.json` (`mode`, `defaultModel`, `reanchorInterval`) >
-default (`strict`, no default model, 10-call re-anchor interval). `<agentDir>`
+`PI_SWARM_REANCHOR_INTERVAL`, `PI_SWARM_PRE_DELEGATE_BUDGET`,
+`PI_SWARM_PROGRESS_INTERVAL`, `PI_SWARM_PROGRESS_GRACE`) > optional JSON file
+`<agentDir>/swarm-workflow.json` (`mode`, `defaultModel`, `reanchorInterval`,
+`preDelegateBudget`, `progressInterval`, `progressGrace`) > default (`strict`,
+no default model, 10-call re-anchor interval, 3-call pre-delegation budget,
+10-call progress interval with 3 grace calls). `<agentDir>`
 defaults to `~/.pi/agent` and honors `PI_CODING_AGENT_DIR`. The extension file
 imports only host types and Node builtins. The companion plugin is a separate
 Pi package installed by `install.sh` or `pi install npm:@tmustier/pi-agent-teams`;

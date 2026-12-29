@@ -9,6 +9,9 @@ interface SwarmConfig {
 	mode: GateMode;
 	defaultModel?: string;
 	reanchorInterval: number;
+	preDelegateBudget: number;
+	progressInterval: number;
+	progressGrace: number;
 }
 
 const MODES: GateMode[] = ["strict", "warn", "off"];
@@ -16,8 +19,11 @@ const SEVERITIES = ["trivial", "small", "medium", "large"];
 const JUDGMENTS = ["accept", "rework", "escalate"];
 const DEFAULT_MODE: GateMode = "strict";
 const DEFAULT_REANCHOR_INTERVAL = 10;
+const DEFAULT_PRE_DELEGATE_BUDGET = 3;
+const DEFAULT_PROGRESS_INTERVAL = 10;
+const DEFAULT_PROGRESS_GRACE = 3;
 const GATE_TOOLS = new Set(["edit", "write"]);
-const PRE_DELEGATE_BLOCK_TOOLS = new Set(["edit", "write", "bash", "codemode"]);
+const SUBSTANTIVE_TOOLS = new Set(["bash", "codemode", "ctx_execute", "ctx_batch"]);
 const DELEGATE_ACTIONS = new Set(["delegate", "task_assign"]);
 const REANCHOR_TEXT =
 	"Swarm workflow re-anchor: stop doing implementation yourself. Re-evaluate the remaining work against the user request, " +
@@ -38,6 +44,17 @@ function parseInterval(value: unknown): number | undefined {
 	if (!Number.isFinite(num)) return undefined;
 	const n = Math.floor(num);
 	return n > 0 ? n : undefined;
+}
+
+function parseNonNegativeInt(value: unknown): number | undefined {
+	if (typeof value === "string") {
+		const trimmed = value.trim();
+		if (!trimmed) return undefined;
+		value = Number(trimmed);
+	}
+	if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+	const n = Math.floor(value);
+	return n >= 0 ? n : undefined;
 }
 
 function parseMode(value: unknown): GateMode | undefined {
@@ -61,7 +78,14 @@ function loadFileConfig(): Partial<SwarmConfig> {
 				? parsed.defaultModel.trim()
 				: undefined;
 		const reanchorInterval = parseInterval(parsed.reanchorInterval ?? parsed.reanchorEvery);
-		return { mode, defaultModel, reanchorInterval };
+		return {
+			mode,
+			defaultModel,
+			reanchorInterval,
+			preDelegateBudget: parseNonNegativeInt(parsed.preDelegateBudget),
+			progressInterval: parseNonNegativeInt(parsed.progressInterval),
+			progressGrace: parseNonNegativeInt(parsed.progressGrace),
+		};
 	} catch {
 		return {};
 	}
@@ -78,7 +102,19 @@ function loadConfig(): SwarmConfig {
 		parseInterval(process.env.PI_SWARM_REANCHOR_EVERY) ??
 		file.reanchorInterval ??
 		DEFAULT_REANCHOR_INTERVAL;
-	return { mode, defaultModel, reanchorInterval };
+	const preDelegateBudget =
+		parseNonNegativeInt(process.env.PI_SWARM_PRE_DELEGATE_BUDGET) ??
+		file.preDelegateBudget ??
+		DEFAULT_PRE_DELEGATE_BUDGET;
+	const progressInterval =
+		parseNonNegativeInt(process.env.PI_SWARM_PROGRESS_INTERVAL) ??
+		file.progressInterval ??
+		DEFAULT_PROGRESS_INTERVAL;
+	const progressGrace =
+		parseNonNegativeInt(process.env.PI_SWARM_PROGRESS_GRACE) ??
+		file.progressGrace ??
+		DEFAULT_PROGRESS_GRACE;
+	return { mode, defaultModel, reanchorInterval, preDelegateBudget, progressInterval, progressGrace };
 }
 
 function buildPromptSection(defaultModel?: string): string {
@@ -89,9 +125,9 @@ function buildPromptSection(defaultModel?: string): string {
 		"## Swarm workflow (mandatory, always on)",
 		"These rules apply to every task, including pure Q&A.",
 		"1. Evaluate and decompose requirements; write a plan/contract before editing (goal/non-goals, owned/forbidden files, acceptance checks, budget): first call `swarm_plan` with severity triage (trivial|small|medium|large), triageRationale, restated taskSummary, steps, acceptance. Show the plan preview and wait for user feedback/approval before delegation; re-plan if feedback changes the task. Pure Q&A still evaluates before answering; only trivial answers skip a team; never self-certify results.",
-		"2. Iron rule: independent tasks (e.g. debugging, verification, install checks) MUST be parallel-delegated to separate sub-agents;",
-		"   the lead MUST NOT execute them itself — only read-only planning/contract work and post-delivery diff review/acceptance verification.",
-		"   In strict mode lead `edit`/`write` stays blocked at all times, even after delegation; `bash`/`codemode` are blocked before delegation and external writes are not covered (workflow guard, not a sandbox or security boundary). Use /swarm-gate warn|off only if the user explicitly asks to override.",
+		"2. Iron rule: independent tasks (e.g. debugging, verification, install checks) MUST be parallel-delegated to separate sub-agents; the lead coordinates rather than implements;",
+		"   the lead MUST NOT execute them itself — only read-only planning/contract work and post-delivery diff review/acceptance verification, plus lightweight read-only checks within the pre-delegation budget.",
+		"   In strict mode lead `edit`/`write` stays blocked at all times, even after delegation; `bash`/`codemode`/`ctx_execute`/`ctx_batch` are blocked before delegation after the configured budget (default 3; 0 blocks immediately), and external writes are not covered (workflow guard, not a sandbox or security boundary). Use /swarm-gate warn|off only if the user explicitly asks to override.",
 		"3. Lead and implementing sub-agent discuss disagreements with static analysis (source/diff/type checks, no speculation) and reach consensus before implementing changes. Mark unresolved items OPEN or BLOCKED; never resolve by rank.",
 		"4. " + modelLine,
 		"5. Every delegation packet must contain:",
@@ -105,7 +141,7 @@ function buildPromptSection(defaultModel?: string): string {
 		"8. Strictly preserve existing functionality: run existing/regression tests and previously working cases.",
 		"   Any regression blocks acceptance; revert cleanly on failure.",
 		"9. The lead verifies evidence and reruns key checks; commit only after consensus and all gates pass (only when authorized or part of the task).",
-		"   Report verified vs unverified items and the models used; never claim unmeasured results.",
+		"   Report progress at milestones (verified facts / unverified / next step) and do not silently chain many tool calls; report verified vs unverified items and models used; never claim unmeasured results.",
 		"10. After each worker reports, call `swarm_review` with worker, result summary, raw evidence, accept/rework/escalate judgment and rationale before team_done or the final answer.",
 		"11. Strict teams mode: spawn workers only with `teams({action:\"member_spawn\", name:\"...\", planRequired:true})` and delegate tasks only with explicit registered assignees.",
 		"   Wait for each worker's `plan_approval_request`, review the plan, and call `plan_approve` or `plan_reject` until consensus; workers stay read-only until approved.",
@@ -122,10 +158,11 @@ function buildSoloPromptSection(defaultModel?: string): string {
 		"   Read-only multica issue inspection commands (`multica issue get`, `comment list`, `children`, `runs`, `timeline`, etc.) are allowed before planning; all other bash and edit/write/codemode are blocked until `swarm_plan` succeeds.",
 		"2. Keep the plan grounded in the issue and repository; read files before writing.",
 		"3. Execute the plan solo with real commands; verify with functional, stress, and regression checks you run yourself.",
-		"4. Report verified vs unverified items and any limits; never claim unmeasured results.",
-		"5. Do not create child issues just to satisfy this workflow; follow multica-platform skill rules if applicable and split only when its sub-issue criteria are met.",
+		"4. Report progress at milestones (verified facts / unverified / next step); do not silently chain many tool calls. Solo/multica only reminds, never hard-blocks.",
+		"5. Report verified vs unverified items and any limits; never claim unmeasured results.",
+		"6. Do not create child issues just to satisfy this workflow; follow multica-platform skill rules if applicable and split only when its sub-issue criteria are met.",
 	];
-	if (defaultModel) lines.push(`6. Default model hint: use \`${defaultModel}\` unless the user specifies another.`);
+	if (defaultModel) lines.push(`7. Default model hint: use \`${defaultModel}\` unless the user specifies another.`);
 	lines.push("Use /swarm-gate warn|off only if the user explicitly asks to override.");
 	return lines.join("\n");
 }
@@ -304,6 +341,9 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 	const config = loadConfig();
 	const defaultModel = config.defaultModel;
 	const reanchorInterval = config.reanchorInterval;
+	const preDelegateBudget = config.preDelegateBudget;
+	const progressInterval = config.progressInterval;
+	const progressGrace = config.progressGrace;
 
 	let sessionMode: GateMode | undefined;
 	let multicaDetected = false;
@@ -325,6 +365,9 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 	let warnNotified = false;
 	let nonTeamCalls = 0;
 	let reanchorPending = false;
+	let preDelegateCalls = 0;
+	let progressCount = 0;
+	let progressReminderPending = false;
 	let anonEditSeq = 0;
 	const pendingTeamsCalls = new Map<string, string>();
 	const pendingPlanRequiredSpawns = new Map<string, boolean>();
@@ -365,6 +408,9 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 		warnNotified = false;
 		nonTeamCalls = 0;
 		reanchorPending = false;
+		preDelegateCalls = 0;
+		progressCount = 0;
+		progressReminderPending = false;
 		reviewAccepted = false;
 		reviewReminded = false;
 		pendingTeamsCalls.clear();
@@ -558,6 +604,14 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 		if (mode === "off") return undefined;
 
 		const toolName = event?.toolName;
+		const isSubstantive = SUBSTANTIVE_TOOLS.has(toolName);
+		const recordSubstantiveCall = (): void => {
+			if (!delegated) preDelegateCalls += 1;
+			if (progressInterval > 0) {
+				progressCount += 1;
+				if (progressCount === progressInterval) progressReminderPending = true;
+			}
+		};
 		const coverage =
 			"bash/codemode and external writes are not covered by this gate; it is a workflow guard, not a sandbox or security boundary.";
 		if (toolName === "teams") {
@@ -624,12 +678,18 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 			}
 			return undefined;
 		}
-		if (!PRE_DELEGATE_BLOCK_TOOLS.has(toolName)) return undefined;
+		if (!GATE_TOOLS.has(toolName) && !isSubstantive) return undefined;
 		if (mode === "strict") {
 			const missingTeams = !teamsAvailable();
 			if (missingTeams && multicaActive(undefined, ctx)) {
-				if (planned) return undefined;
-				if (toolName === "bash" && isBootstrapMulticaCommand(event?.input)) return undefined;
+				if (planned) {
+					if (isSubstantive) recordSubstantiveCall();
+					return undefined;
+				}
+				if (toolName === "bash" && isBootstrapMulticaCommand(event?.input)) {
+					if (isSubstantive) recordSubstantiveCall();
+					return undefined;
+				}
 				const action = toolName === "bash" ? "bash" : toolName === "codemode" ? "codemode" : "edit/write";
 				return {
 					block: true,
@@ -654,14 +714,29 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 					reason: `Swarm gate (strict): the plan preview is pending user feedback/approval. Show the plan preview to the user and wait for the next user message before delegation, substantive bash or codemode. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks to override.`,
 				};
 			}
-			if (!delegated) {
+			if (isSubstantive && !delegated) {
+				if (preDelegateBudget > 0 && preDelegateCalls < preDelegateBudget) {
+					recordSubstantiveCall();
+					return undefined;
+				}
 				return {
 					block: true,
-					reason: `Swarm gate (strict): lead must first evaluate/split and delegate substantive work (including investigations, tests and verification tasks) via \`teams\` operator action delegate/task_assign; lead may only read files to write the contract/plan, then delegate. After a successful delegation bash is allowed for verification; edit/write remain blocked at all times. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks to override.`,
+					reason: `Swarm gate (strict): lead must first evaluate/split and delegate substantive work (including investigations, tests and verification tasks) via \`teams\` operator action delegate/task_assign; lead may only read files to write the contract/plan; pre-delegation budget of ${preDelegateBudget} substantive call(s) is exhausted. Delegate via teams or explain to the user why it must stay with the lead. After a successful delegation substantive tools are allowed for verification; edit/write remain blocked at all times. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks to override.`,
 				};
+			}
+			if (isSubstantive) {
+				const interactive = !soloMode(ctx) && !multicaActive(undefined, ctx);
+				if (interactive && progressInterval > 0 && progressCount >= progressInterval + progressGrace) {
+					return {
+						block: true,
+						reason: `Swarm gate (strict): progress checkpoint required after ${progressCount} substantive call(s). Stop and send the user a concise progress summary (verified facts, unverified items, next step) before more substantive tools; read/review/plan calls remain allowed and the next user turn resumes execution. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks to override.`,
+					};
+				}
+				recordSubstantiveCall();
 			}
 			return undefined;
 		}
+		if (isSubstantive) recordSubstantiveCall();
 		if (!GATE_TOOLS.has(toolName)) return undefined;
 
 		if (mode === "warn" && !warnNotified) {
@@ -713,6 +788,9 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 				delegated = true;
 				nonTeamCalls = 0;
 				reanchorPending = false;
+				preDelegateCalls = 0;
+				progressCount = 0;
+				progressReminderPending = false;
 				reviewAccepted = false;
 				reviewReminded = false;
 				lastReview = undefined;
@@ -743,21 +821,31 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("context", (event: any, ctx: any) => {
-		if (effectiveMode() === "off" || !reanchorPending) return undefined;
+		if (effectiveMode() === "off" || (!reanchorPending && !progressReminderPending)) return undefined;
 		const messages = Array.isArray(event?.messages) ? event.messages : [];
 		if (hasUnresolvedToolCalls(messages)) return undefined;
-		reanchorPending = false;
-		nonTeamCalls = 0;
-		return {
-			messages: [
-				...messages,
-				{
-					role: "user",
-					content: [{ type: "text", text: soloMode(ctx) ? REANCHOR_SOLO_TEXT : REANCHOR_TEXT }],
-					timestamp: Date.now(),
-				},
-			],
-		};
+		const additions: any[] = [];
+		if (reanchorPending) {
+			reanchorPending = false;
+			nonTeamCalls = 0;
+			additions.push({
+				role: "user",
+				content: [{ type: "text", text: soloMode(ctx) ? REANCHOR_SOLO_TEXT : REANCHOR_TEXT }],
+				timestamp: Date.now(),
+			});
+		}
+		if (progressReminderPending) {
+			progressReminderPending = false;
+			additions.push({
+				role: "user",
+				content: [{
+					type: "text",
+					text: "Swarm progress checkpoint: summarize for the user what is verified, what remains unverified, and the next step; do not silently chain many more tool calls.",
+				}],
+				timestamp: Date.now(),
+			});
+		}
+		return { messages: [...messages, ...additions] };
 	});
 
 	pi.on("agent_before_settle", (event: any, ctx: any) => {
@@ -832,8 +920,13 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 						`solo=${soloMode()}`,
 						`planned=${planned}`,
 						`nonTeamCalls=${nonTeamCalls}`,
+						`preDelegateCalls=${preDelegateCalls}`,
+						`progressCount=${progressCount}`,
 						`planRequiredWorkers=${[...planRequiredWorkers].sort().join(",") || "none"}`,
 						`reanchorEvery=${reanchorInterval}`,
+						`preDelegateBudget=${preDelegateBudget}`,
+						`progressInterval=${progressInterval}`,
+						`progressGrace=${progressGrace}`,
 						`defaultModel=${defaultModel ?? "none"}`,
 					].join(" "),
 				);
@@ -858,6 +951,9 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 				teardownReminded = false;
 				nonTeamCalls = 0;
 				reanchorPending = false;
+				preDelegateCalls = 0;
+				progressCount = 0;
+				progressReminderPending = false;
 				pendingTeamsCalls.clear();
 				pendingPlanRequiredSpawns.clear();
 				planRequiredWorkers.clear();

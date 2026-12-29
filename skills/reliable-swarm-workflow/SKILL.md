@@ -72,9 +72,12 @@ and reminder, not a filesystem sandbox: only the tool calls it intercepts (such
 as `edit`/`write`/`bash`/`codemode`) can be gated, while other tools, scripts
 and external writes are not covered. In `strict` mode (the default) it blocks
 the lead's `edit`/`write` calls throughout the task, not just before delegation,
-and blocks `bash`/`codemode` until the current user turn has a successful
-`delegate`/`task_assign` via `teams`, so the lead must plan read-only and
-delegate substantive work (including investigations/tests/verification) first.
+and in interactive teams mode allows at most `preDelegateBudget` (default 3,
+env `PI_SWARM_PRE_DELEGATE_BUDGET`, file `preDelegateBudget`) substantive
+calls (`bash`/`codemode`/`ctx_execute`/`ctx_batch`) before the first successful
+`delegate`/`task_assign` via `teams`, then blocks further substantive calls so
+the lead delegates or explains to the user; set the budget to `0` for the old
+immediate pre-delegation block.
 In strict teams mode the lead must first call `swarm_plan` with a severity triage
 (`trivial`/`small`/`medium`/`large`), triage rationale, restated task summary,
 goal, steps and acceptance checks; the plan preview must be shown to the user
@@ -98,13 +101,22 @@ triage fields but does not wait for a preview turn. `bash` can still write files
 and external writes are not covered, so workflow rules remain policy. It emits
 an advisory reminder if edits are not followed by a successful `bash` check, a
 review reminder before settling if a delegation has no accepted review, and
-resets gate state per user turn. After a configurable number of non-`teams`
-tool calls (default 10), it queues an advisory re-anchor reminder to
-re-evaluate remaining work, update the plan/task list, and delegate the next
-step instead of editing as lead. Before settling, it reads the current team
-state and reminds the lead to close online teammates and unfinished tasks with
-`teams` action `team_done` (use `all:true` only to force past in-progress
-tasks). Modes are `strict`, `warn`, or `off` via
+resets gate state per user turn. The lead coordinates rather than implements: it may run lightweight read-only
+checks within budget and must summarize progress at milestones (verified facts /
+unverified / next step) instead of silently chaining many tool calls. After a
+configurable number of non-`teams` tool calls (default 10), it queues an
+advisory re-anchor reminder to re-evaluate remaining work, update the
+plan/task list, and delegate the next step instead of editing as lead. It also
+counts substantive calls per user turn (resetting on a new user turn and after
+successful delegation): at `progressInterval` (default 10, env
+`PI_SWARM_PROGRESS_INTERVAL`) it injects a concise progress-summary reminder,
+allows `progressGrace` (default 3, env `PI_SWARM_PROGRESS_GRACE`) more calls,
+then hard-blocks the next substantive call in interactive strict mode until the
+lead reports to the user; set `progressInterval=0` to disable this gate, and
+solo/Multica and warn modes only remind, never hard-block. Before settling, it
+reads the current team state and reminds the lead to close online teammates and
+unfinished tasks with `teams` action `team_done` (use `all:true` only to force
+past in-progress tasks). Modes are `strict`, `warn`, or `off` via
 `/swarm-gate <mode>`, environment (`PI_SWARM_GATE_MODE`,
 `PI_SWARM_DEFAULT_MODEL`), or `<agentDir>/swarm-workflow.json`; the re-anchor
 interval is configured with `PI_SWARM_REANCHOR_INTERVAL` or `reanchorInterval`.
@@ -483,8 +495,10 @@ Models used: <role -> provider/model/version, cost/budget when known>
 - Passing review and tests cannot prove the absence of all defects; they reduce
   risk in proportion to coverage.
 - The gate extension is not a sandbox: it intercepts only the tool calls it
-  registers. In strict mode it blocks `edit`/`write` at all times and blocks
-  `bash`/`codemode` before a successful delegation in the current user turn;
+  registers. In strict mode it blocks `edit`/`write` at all times and in
+  interactive teams mode allows only a configurable pre-delegation budget of
+  `bash`/`codemode`/`ctx_execute`/`ctx_batch` calls before a successful
+  delegation in the current user turn (`0` blocks immediately);
   it also enforces triaged `swarm_plan` with a plan-preview user feedback wait
   and an accepted `swarm_review` before `team_done` in teams mode. Strict teams
   mode additionally requires plan-required worker spawns and explicit

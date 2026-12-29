@@ -721,9 +721,11 @@ sh install.sh
 不是沙盒，也不是合规性的机械证明。
 
 - `strict`（默认）：在整个任务期间阻止主 agent 的 `edit`/`write` 工具调用，
-  而不仅是委派前。它还会阻止 `bash` 和 `codemode`，直到当前用户轮次通过
-  `teams` 记录一次成功的 `delegate`/`task_assign`，迫使主 agent 先只读规划、
-  再评估/拆分并委派实质工作（含调查/测试/验证）。委派前必须先调用
+  而不仅是委派前。它还统计实质性执行（`bash`/`codemode`/`ctx_execute`/
+  `ctx_batch`）：在当前用户轮次首次通过 `teams` 成功 `delegate`/`task_assign`
+  前最多允许 `preDelegateBudget` 次调用（默认 3；设为 `0` 恢复立即阻止），之后
+  阻止更多实质性调用，要求主 agent 委派或向用户说明。主 agent 以协调为主而非
+  自己实现，并在里程碑处汇报进度（已验证 / 未验证 / 下一步）。委派前必须先调用
   `swarm_plan`，提供必需的严重度分诊（`trivial`/`small`/`medium`/`large`）、
   分诊依据 `triageRationale`、复述的任务摘要 `taskSummary`、目标、步骤和验收项；
   规划成功后会进入计划预览等待态：必须向用户展示计划预览，并在下一条用户消息
@@ -753,6 +755,13 @@ sh install.sh
 `PI_SWARM_REANCHOR_INTERVAL` 或 `<agentDir>/swarm-workflow.json` 中的
 `reanchorInterval` 设置间隔。
 
+实质性调用也按用户轮次计数（新用户轮次和成功委派后清零）。达到
+`progressInterval`（默认 10）时注入简洁的进度汇报提醒；再允许
+`progressGrace`（默认 3）次调用后，交互式 strict 模式会硬阻止下一次实质性调用，
+直到主 agent 向用户汇报。将 `PI_SWARM_PROGRESS_INTERVAL` / `progressInterval`
+设为 `0` 可禁用，`PI_SWARM_PROGRESS_GRACE` / `progressGrace` 可调节宽限次数。
+单人/Multica 和 warn 模式只提醒、不硬阻止。
+
 在即将结束本轮前，扩展还会读取 `<agentDir>/teams/<sessionId>` 中的当前
 会话团队状态。如果仍有 teammate 在线，或存在 pending/in_progress 任务，
 会追加一条提醒，要求核对 `member_status` 并用 `teams({action:"team_done"})`
@@ -763,9 +772,12 @@ sh install.sh
 `/swarm-gate strict|warn|off` 更改会话模式。配置优先级从高到低为：
 会话命令 >
 环境变量（`PI_SWARM_GATE_MODE`、`PI_SWARM_DEFAULT_MODEL`、
-`PI_SWARM_REANCHOR_INTERVAL`）> 可选 JSON 文件
-`<agentDir>/swarm-workflow.json`（`mode`、`defaultModel`、`reanchorInterval`）>
-默认值（`strict`，无默认模型，10 次调用的重新锚定间隔）。`<agentDir>`
+`PI_SWARM_REANCHOR_INTERVAL`、`PI_SWARM_PRE_DELEGATE_BUDGET`、
+`PI_SWARM_PROGRESS_INTERVAL`、`PI_SWARM_PROGRESS_GRACE`）> 可选 JSON 文件
+`<agentDir>/swarm-workflow.json`（`mode`、`defaultModel`、`reanchorInterval`、
+`preDelegateBudget`、`progressInterval`、`progressGrace`）>
+默认值（`strict`，无默认模型，10 次调用重新锚定间隔，委派前预算 3 次，
+进度间隔 10 次并宽限 3 次）。`<agentDir>`
 默认为 `~/.pi/agent`，并遵循 `PI_CODING_AGENT_DIR`。该扩展文件只导入宿主
 类型和 Node 内置模块。配套插件是独立的 Pi 包，由 `install.sh` 或
 `pi install npm:@tmustier/pi-agent-teams` 安装；测试通过 `npm test`

@@ -14,6 +14,9 @@ const ENV_KEYS = [
 	"PI_SWARM_DEFAULT_MODEL",
 	"PI_SWARM_REANCHOR_INTERVAL",
 	"PI_SWARM_REANCHOR_EVERY",
+	"PI_SWARM_PRE_DELEGATE_BUDGET",
+	"PI_SWARM_PROGRESS_INTERVAL",
+	"PI_SWARM_PROGRESS_GRACE",
 ];
 const MULTICA_ENV_KEYS = [
 	"MULTICA_TASK_ID",
@@ -362,8 +365,8 @@ test("(b) strict blocks lead edit/write at all times, including after successful
 	assert.equal((await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx))?.block, true);
 });
 
-test("(b2) strict blocks bash/codemode before delegation; after delegate bash runs while edit/write stay blocked", async () => {
-	const ext = makeExtension();
+test("(b2) strict blocks bash/codemode before delegation at budget 0; after delegate bash runs while edit/write stay blocked", async () => {
+	const ext = makeExtension({ config: { preDelegateBudget: 0 } });
 	const ctx = createCtx();
 	await ext.emit("before_agent_start", promptEvent("user"), ctx);
 	for (const toolName of ["bash", "codemode"]) {
@@ -1231,7 +1234,7 @@ test("(r) multica adaptation preserves non-multica, teams-present, warn and off 
 	assert.doesNotMatch(plainBlocked.reason, /call swarm_plan first/);
 
 	await withEnv({ MULTICA_TASK_ID: "task-1" }, async () => {
-		const teamsExt = makeExtension({ tools: [...SOLO_TOOLS, "teams"] });
+		const teamsExt = makeExtension({ tools: [...SOLO_TOOLS, "teams"], config: { preDelegateBudget: 0 } });
 		const teamsCtx = createCtx();
 		const teamsEvent = promptEvent("user");
 		await teamsExt.emit("before_agent_start", teamsEvent, teamsCtx);
@@ -1654,4 +1657,163 @@ test("(y) warn/off and solo modes do not require planRequired member_spawn or ex
 		assert.equal(plan.details.pendingUserFeedback, false);
 		assert.equal(await solo.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, soloCtx), undefined);
 	});
+});
+
+test("(z1) config defaults, env/file precedence, zero values and status exposure", async () => {
+	const ext = makeExtension({ config: { preDelegateBudget: 2, progressInterval: 7, progressGrace: 1 } });
+	const ctx = createCtx();
+	await ext.commands.get("swarm-gate").handler("", ctx);
+	const msg = ctx.notifications.at(-1).message;
+	assert.match(msg, /preDelegateBudget=2/);
+	assert.match(msg, /progressInterval=7/);
+	assert.match(msg, /progressGrace=1/);
+	const env = makeExtension({
+		config: { preDelegateBudget: 2, progressInterval: 7, progressGrace: 1 },
+		env: { PI_SWARM_PRE_DELEGATE_BUDGET: "0", PI_SWARM_PROGRESS_INTERVAL: "0", PI_SWARM_PROGRESS_GRACE: "0" },
+	});
+	const ectx = createCtx();
+	await env.commands.get("swarm-gate").handler("", ectx);
+	assert.match(ectx.notifications.at(-1).message, /preDelegateBudget=0/);
+	assert.match(ectx.notifications.at(-1).message, /progressInterval=0/);
+	assert.match(ectx.notifications.at(-1).message, /progressGrace=0/);
+	const defaults = makeExtension();
+	const dctx = createCtx();
+	await defaults.commands.get("swarm-gate").handler("", dctx);
+	assert.match(dctx.notifications.at(-1).message, /preDelegateBudget=3/);
+	assert.match(dctx.notifications.at(-1).message, /progressInterval=10/);
+	assert.match(dctx.notifications.at(-1).message, /progressGrace=3/);
+});
+
+test("(z1b) empty/whitespace numeric config falls back to file/default and explicit 0 stays 0", async () => {
+	const emptyEnv = makeExtension({
+		config: { preDelegateBudget: 4, progressInterval: 5, progressGrace: 6 },
+		env: { PI_SWARM_PRE_DELEGATE_BUDGET: "", PI_SWARM_PROGRESS_INTERVAL: "  ", PI_SWARM_PROGRESS_GRACE: "" },
+	});
+	const ectx = createCtx();
+	await emptyEnv.commands.get("swarm-gate").handler("", ectx);
+	assert.match(ectx.notifications.at(-1).message, /preDelegateBudget=4/);
+	assert.match(ectx.notifications.at(-1).message, /progressInterval=5/);
+	assert.match(ectx.notifications.at(-1).message, /progressGrace=6/);
+
+	const emptyFile = makeExtension({ config: { preDelegateBudget: "", progressInterval: " ", progressGrace: "" } });
+	const fctx = createCtx();
+	await emptyFile.commands.get("swarm-gate").handler("", fctx);
+	assert.match(fctx.notifications.at(-1).message, /preDelegateBudget=3/);
+	assert.match(fctx.notifications.at(-1).message, /progressInterval=10/);
+	assert.match(fctx.notifications.at(-1).message, /progressGrace=3/);
+
+	const zero = makeExtension({ env: { PI_SWARM_PRE_DELEGATE_BUDGET: "0", PI_SWARM_PROGRESS_INTERVAL: " 0 ", PI_SWARM_PROGRESS_GRACE: "0" } });
+	const zctx = createCtx();
+	await zero.commands.get("swarm-gate").handler("", zctx);
+	assert.match(zctx.notifications.at(-1).message, /preDelegateBudget=0/);
+	assert.match(zctx.notifications.at(-1).message, /progressInterval=0/);
+	assert.match(zctx.notifications.at(-1).message, /progressGrace=0/);
+});
+
+test("(z2) pre-delegation budget allows N substantive tools then blocks N+1; non-substantive not counted; edit/write always blocked", async () => {
+	const tools = ["read", "bash", "codemode", "ctx_execute", "ctx_batch", "edit", "write", "teams"];
+	const ext = makeExtension({ tools, activeTools: tools, config: { preDelegateBudget: 3 } });
+	const ctx = createCtx();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	for (let i = 0; i < 5; i += 1) {
+		assert.equal(await ext.emit("tool_call", { toolName: "read", input: { path: "a" } }, ctx), undefined);
+		await ext.emit("tool_execution_end", toolEnd("read"), ctx);
+	}
+	const allowed = ["bash", "ctx_execute", "ctx_batch"];
+	for (const toolName of allowed) {
+		assert.equal(await ext.emit("tool_call", { toolName, input: { command: "echo hi" } }, ctx), undefined, `${toolName} budget call allowed`);
+		await ext.emit("tool_execution_end", toolEnd(toolName), ctx);
+	}
+	for (const toolName of ["bash", "codemode", "ctx_execute", "ctx_batch"]) {
+		const blocked = await ext.emit("tool_call", { toolName, input: { command: "echo hi" } }, ctx);
+		assert.equal(blocked?.block, true, `${toolName} blocked past budget`);
+		assert.match(blocked.reason, /budget.*exhausted/i);
+		assert.match(blocked.reason, /Delegate via teams or explain to the user/i);
+	}
+	assert.equal((await ext.emit("tool_call", { toolName: "edit", input: { path: "a" } }, ctx))?.block, true);
+	assert.equal((await ext.emit("tool_call", { toolName: "write", input: { path: "a" } }, ctx))?.block, true);
+	const previewExt = makeExtension({ config: { preDelegateBudget: 5 } });
+	const pctx = createCtx();
+	await previewExt.emit("before_agent_start", promptEvent("user"), pctx);
+	await previewExt.registeredTools.get("swarm_plan").execute("p", TRIAGED_PLAN);
+	assert.match((await previewExt.emit("tool_call", { toolName: "bash", input: { command: "ls" } }, pctx))?.reason, /pending user feedback/i);
+});
+
+test("(z3) post-delegation substantive calls are allowed and edit/write stay blocked", async () => {
+	const ext = makeExtension({ config: { preDelegateBudget: 1 } });
+	const ctx = createCtx();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await spawnPlanRequiredWorker(ext, ctx, { name: "worker", toolCallId: "zb-spawn" });
+	await ext.registeredTools.get("swarm_plan").execute("zb-plan", TRIAGED_PLAN);
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "echo 1" } }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("bash"), ctx);
+	assert.equal((await ext.emit("tool_call", { toolName: "bash", input: { command: "echo 2" } }, ctx))?.block, true);
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "zb-del", input: delegateInput(["worker"]) }, ctx);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "zb-del", result: delegateResult() }), ctx);
+	for (const toolName of ["bash", "ctx_execute", "ctx_batch", "codemode"]) {
+		assert.equal(await ext.emit("tool_call", { toolName, input: { command: "echo" } }, ctx), undefined, `${toolName} allowed after delegation`);
+		await ext.emit("tool_execution_end", toolEnd(toolName), ctx);
+	}
+	assert.equal((await ext.emit("tool_call", { toolName: "edit", input: { path: "a" } }, ctx))?.block, true);
+});
+
+test("(z4) progress reminder + grace + hard block interactive; reset on user turn/delegation; solo/warn never hard-block", async () => {
+	const ext = makeExtension({ config: { preDelegateBudget: 3, progressInterval: 2, progressGrace: 1 } });
+	const ctx = createCtx();
+	const history = transcriptWithToolResult();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await spawnPlanRequiredWorker(ext, ctx, { name: "worker", toolCallId: "zp-spawn" });
+	await ext.registeredTools.get("swarm_plan").execute("zp-plan", TRIAGED_PLAN);
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "zp-del", input: delegateInput(["worker"]) }, ctx);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "zp-del", result: delegateResult() }), ctx);
+	for (let i = 0; i < 2; i += 1) {
+		assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "echo" } }, ctx), undefined);
+		await ext.emit("tool_execution_end", toolEnd("bash"), ctx);
+	}
+	const injected = await ext.emit("context", { type: "context", messages: history }, ctx);
+	assert.match(injected?.messages.at(-1)?.content?.[0]?.text ?? "", /progress checkpoint/i);
+	assert.match(injected.messages.at(-1).content[0].text, /verified.*unverified.*next step/i);
+	assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "echo grace" } }, ctx), undefined, "grace call allowed");
+	await ext.emit("tool_execution_end", toolEnd("bash"), ctx);
+	const blocked = await ext.emit("tool_call", { toolName: "ctx_execute", input: {} }, ctx);
+	assert.equal(blocked?.block, true);
+	assert.match(blocked.reason, /progress summary/i);
+	assert.equal(await ext.emit("tool_call", { toolName: "read", input: { path: "a" } }, ctx), undefined, "read allowed while blocked");
+	assert.equal(await ext.emit("tool_call", { toolName: "swarm_review", input: {} }, ctx), undefined, "review allowed while blocked");
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "echo reset" } }, ctx), undefined, "new user turn resets");
+
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await spawnPlanRequiredWorker(ext, ctx, { name: "worker2", toolCallId: "zp-spawn2" });
+	await ext.registeredTools.get("swarm_plan").execute("zp-plan2", TRIAGED_PLAN);
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	for (let i = 0; i < 2; i += 1) await ext.emit("tool_call", { toolName: "bash", input: { command: "echo pre" } }, ctx);
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "zp-del2", input: delegateInput(["worker2"]) }, ctx);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "zp-del2", result: delegateResult({ assignee: "worker2" }) }), ctx);
+	assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "echo after" } }, ctx), undefined);
+
+	await withEnv({ MULTICA_TASK_ID: "task-1" }, async () => {
+		const solo = makeExtension({ tools: SOLO_TOOLS, config: { progressInterval: 1, progressGrace: 0 } });
+		const sctx = createCtx();
+		await solo.emit("before_agent_start", promptEvent("user"), sctx);
+		await solo.registeredTools.get("swarm_plan").execute("sp", TRIAGED_PLAN);
+		for (let i = 0; i < 4; i += 1) {
+			assert.equal(await solo.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, sctx), undefined, `solo bash ${i} allowed`);
+			await solo.emit("tool_execution_end", toolEnd("bash"), sctx);
+		}
+	});
+	const warn = makeExtension({ env: { PI_SWARM_GATE_MODE: "warn" }, config: { progressInterval: 1, progressGrace: 0 } });
+	const wctx = createCtx();
+	await warn.emit("before_agent_start", promptEvent("user"), wctx);
+	for (let i = 0; i < 3; i += 1) assert.equal(await warn.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, wctx), undefined);
+	const disabled = makeExtension({ config: { preDelegateBudget: 5, progressInterval: 0 } });
+	const xctx = createCtx();
+	await disabled.emit("before_agent_start", promptEvent("user"), xctx);
+	for (let i = 0; i < 4; i += 1) {
+		assert.equal(await disabled.emit("tool_call", { toolName: "bash", input: { command: "x" } }, xctx), undefined);
+		await disabled.emit("tool_execution_end", toolEnd("bash"), xctx);
+	}
+	assert.equal(await disabled.emit("context", { type: "context", messages: history }, xctx), undefined, "progressInterval=0 disables reminder");
 });
