@@ -26,7 +26,8 @@
   },
   "pi": {
     "extensions": [
-      "./extensions/swarm-workflow.ts"
+      "./extensions/swarm-workflow.ts",
+      "./extensions/advisor.ts"
     ],
     "skills": [
       "./skills"
