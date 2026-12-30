@@ -80,9 +80,25 @@ the lead delegates or explains to the user; set the budget to `0` for the old
 immediate pre-delegation block.
 In strict teams mode the lead must first call `swarm_plan` with a severity triage
 (`trivial`/`small`/`medium`/`large`), triage rationale, restated task summary,
-goal, steps and acceptance checks; the plan preview must be shown to the user
-and delegation/substantive `bash`/`codemode` stay blocked until the next user
-message gives feedback/approval. Re-planning requires another feedback turn.
+goal, steps and acceptance checks; the recorded plan is informational. Routine
+in-scope investigation, reversible edits, tests, plan/progress updates,
+delegation and in-scope replans proceed without any user approval turn. Human,
+queued and extension/synthetic messages are never parsed to infer authorization;
+synthetic or queued messages do not reset recorded plan/delegation/review state,
+and `/swarm-approve` only explains the policy without granting authorization.
+The narrow prompt policy asks the user only when not already explicitly
+authorized for commit/push/PR, unrecoverable board risk or physical
+intervention, or clearly new scope; honor authorization already stated in the
+request and state assumptions conservatively. No regex or command classifier
+gates commit/push, `sudo`, remote commands or device commands: the extension is
+a workflow guard/reminder, not a sandbox, security boundary, or proof of user
+intent; model compliance is not guaranteed.
+Use the observational `swarm_progress` tool (`verified`/`unverified` string
+arrays, `nextStep`, optional `summary`/`taskId`; extra properties rejected) for
+same-scope execution updates instead of re-planning. It is concurrency-safe,
+never modifies plans, authorization, delegation, reviews, progress counters or
+gates, and never approves or unlocks anything. Plan changes are reported
+informationally (`planChanged`) and never create a blanket approval wait.
 Strict teams mode also requires spawning workers with `planRequired:true`,
 delegating only to explicit registered assignees (no auto-spawn via `delegate`),
 and reviewing each worker's `plan_approval_request` with `plan_approve` or
@@ -107,11 +123,12 @@ After a successful delegation `bash` is allowed for verification while
 `edit`/`write` stay blocked; `team_done` is blocked until `swarm_review` records
 worker, result summary, raw evidence, judgment (`accept`/`rework`/`escalate`) and
 rationale, and only `accept` satisfies the gate. Solo mode also requires the
-triage fields but does not wait for a preview turn. `bash` can still write files
-and external writes are not covered, so workflow rules remain policy. It emits
-an advisory reminder if edits are not followed by a successful `bash` check, a
-review reminder before settling if a delegation has no accepted review, and
-resets gate state per user turn. The lead coordinates rather than implements: it may run lightweight read-only
+triage fields; no mode waits for a user preview turn. `bash` can still write
+files and external writes are not covered, so workflow rules remain policy. It
+emits an advisory reminder if edits are not followed by a successful `bash`
+check, a review reminder before settling if a delegation has no accepted review,
+and resets transient reminders/counters on non-empty interactive/rpc turns while
+preserving recorded plan/delegation/review state. The lead coordinates rather than implements: it may run lightweight read-only
 checks within budget and must summarize progress at milestones (verified facts /
 unverified / next step) instead of silently chaining many tool calls. After a
 configurable number of non-`teams` tool calls (default 10), it queues an
@@ -121,12 +138,16 @@ counts substantive calls per user turn (resetting on a new user turn and after
 successful delegation): at `progressInterval` (default 10, env
 `PI_SWARM_PROGRESS_INTERVAL`) it injects a concise progress-summary reminder,
 allows `progressGrace` (default 3, env `PI_SWARM_PROGRESS_GRACE`) more calls,
-then hard-blocks the next substantive call in interactive strict mode until the
-lead reports to the user; set `progressInterval=0` to disable this gate, and
-solo/Multica and warn modes only remind, never hard-block. Before settling, it
-reads the current team state and reminds the lead to close online teammates and
-unfinished tasks with `teams` action `team_done` (use `all:true` only to force
-past in-progress tasks). Modes are `strict`, `warn`, or `off` via
+then hard-blocks the next substantive call and latches the progress gate for
+the rest of the assistant parallel batch in interactive strict mode; the latch
+clears only when an assistant message with progress text is emitted, on
+delegation, or on a human turn, resetting the counter so the next milestone
+re-arms without another user turn. Set `progressInterval=0` to disable this
+gate, and solo/Multica and warn modes only remind, never hard-block. Before
+settling, it reads the current team state and reminds the lead when teammates
+are online or tasks are in progress to close the team with `teams` action
+`team_done` (use `all:true` only to force past in-progress tasks); pending-only
+stale tasks with all workers offline do not force a teardown turn. Modes are `strict`, `warn`, or `off` via
 `/swarm-gate <mode>`, environment (`PI_SWARM_GATE_MODE`,
 `PI_SWARM_DEFAULT_MODEL`), or `<agentDir>/swarm-workflow.json`; the re-anchor
 interval is configured with `PI_SWARM_REANCHOR_INTERVAL` or `reanchorInterval`.

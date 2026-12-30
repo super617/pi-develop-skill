@@ -636,8 +636,12 @@ What the workflow does not guarantee:
 ├── package.json                              # Pi package manifest
 ├── install.sh                                # one-click installer
 ├── extensions/swarm-workflow.ts              # always-on swarm gate extension
+├── extensions/advisor.ts                     # explicit advisor command/tool
+├── extensions/advisor-core.mjs               # pure advisor logic
 ├── tests/swarm-workflow.test.mjs             # extension tests (node --test)
+├── tests/advisor-core.test.mjs               # advisor tests (node --test)
 ├── skills/reliable-swarm-workflow/SKILL.md   # the skill (English)
+├── docs/advisor.md                           # advisor extension usage
 ├── docs/workflow.html                        # standalone visual guide
 ├── README.md
 ├── README.zh-CN.md
@@ -791,10 +795,18 @@ mechanical proof of compliance.
   milestones (verified / unverified / next step). Before
   delegating, the lead must call `swarm_plan` with a required severity triage
   (`trivial`/`small`/`medium`/`large`), triage rationale, restated task summary,
-  goal, steps and acceptance checks. After a successful plan the plan preview
-  must be shown to the user; delegation and substantive `bash`/`codemode` stay
-  blocked until the next user message supplies feedback/approval, and re-planning
-  requires another feedback turn. Strict teams mode also forces every worker to
+  goal, steps and acceptance checks. Plans are informational: routine in-scope
+  investigation, reversible edits, tests, plan/progress updates, delegation and
+  in-scope replans proceed without a user approval turn. Human, queued and
+  extension/synthetic messages are never parsed to infer authorization and do
+  not reset recorded plan/delegation/review state; `/swarm-approve` only explains
+  the policy and grants no authorization. The narrow prompt policy asks the user
+  only when not already explicitly authorized for commit/push/PR, unrecoverable
+  board risk or physical intervention, or clearly new scope; honor authorization
+  already stated in the request. No regex or command classifier gates
+  commit/push, `sudo`, remote or device commands; the extension is a workflow
+  guard/reminder, not a sandbox, security boundary or proof of user intent.
+  Strict teams mode also forces every worker to
   be spawned with `planRequired:true`: `member_spawn` without it is blocked, and
   `delegate`/`task_assign` are blocked unless every task has an explicit
   assignee already spawned in plan-required mode (no auto-spawn fallback via
@@ -813,9 +825,18 @@ mechanical proof of compliance.
   per-action sandbox, because the worker does not load this extension. It also
   emits an advisory reminder when edits are not followed by a successful `bash`
   check, a review reminder at task end if a delegation has no accepted review,
-  and a teardown reminder if teammates remain online or tasks are unfinished.
+  and a teardown reminder while teammates are online or tasks are in progress
+  (stale pending-only tasks with all workers offline do not force a turn).
   This is workflow enforcement, not a semantic guarantee that plans, feedback or
   reviews are accurate.
+  The observational `swarm_progress` tool accepts structured `verified` and
+  `unverified` string lists, `nextStep`, and optional `summary`/`taskId`
+  (`additionalProperties:false`). Use it for same-scope execution updates
+  instead of re-planning; it is concurrency-safe and never modifies plans,
+  authorization, delegation, reviews, progress counters or gates, or approves
+  anything. Plan changes are reported informationally (`planChanged`) and never
+  create a blanket approval wait; model compliance with the prompt is not
+  guaranteed.
 - `warn`: never blocks, still tracks delegation/edit state and emits the
   reminder.
 - `off`: disables the prompt section and all gate behavior.
@@ -829,8 +850,11 @@ or `reanchorInterval` in `<agentDir>/swarm-workflow.json`.
 Substantive calls are also counted per user turn (reset on a new user turn and
 on successful delegation). At `progressInterval` (default 10) the extension
 injects a concise progress-summary reminder; `progressGrace` (default 3) more
-calls are allowed, then the next substantive call is hard-blocked in
-interactive strict mode until the lead reports to the user. Set
+calls are allowed, then the next substantive call is hard-blocked and the
+progress gate latches for the rest of the assistant parallel batch in
+interactive strict mode. The latch clears only when an assistant message with
+progress text is emitted, on delegation, or on a human turn, resetting the
+counter so the next milestone re-arms without another user turn. Set
 `PI_SWARM_PROGRESS_INTERVAL` / `progressInterval` to `0` to disable, and
 `PI_SWARM_PROGRESS_GRACE` / `progressGrace` to tune the grace calls. Solo/Multica
 and warn modes only remind, never hard-block.
@@ -865,7 +889,7 @@ it can be disabled via env/file, and warn mode notifies without blocking.
 
 Before settling, the extension also reads the current session's team state
 from `<agentDir>/teams/<sessionId>`. If any teammate is still online or any
-task is pending/in-progress, it appends one reminder to verify `member_status`
+task is in progress, it appends one reminder to verify `member_status`
 and close the team with `teams({action:"team_done"})` (use `all:true` only to
 force past in-progress tasks), so the lead does not finish with live
 sub-agents. `/team cleanup` is only for removing the team directory/worktrees.
@@ -911,6 +935,27 @@ turn re-locks. Solo mode remains plan-first but does not need the teams
 plan-preview user feedback wait.
 - When `teams` is available, or outside Multica, the existing strict prompt
 and gate are unchanged. `warn` and `off` are unchanged.
+
+## Advisor extension
+
+The package also ships an explicit-call advisor extension for on-demand review
+opinions. It never runs automatically: `/advisor ask` and the opt-in
+`advisor_ask` tool require per-call confirmation, the tool is disabled by
+default, defaults are session-only, and no Pi config files are written. Model
+listing reflects configured credentials only, not reachability or inference.
+
+```text
+/advisor list
+/advisor set <provider/model>
+/advisor clear
+/advisor ask [--model provider/model] <prompt>
+/advisor enable-tool | disable-tool
+```
+
+Install or update with `pi install git:github.com/super617/pi-develop-skill`
+(or pin a branch/commit with `@<ref>` when the change is not on `main` yet),
+then start a new session or run `/reload`. See
+[docs/advisor.md](docs/advisor.md) for details, safety limits, and tests.
 
 ## Using the skill
 

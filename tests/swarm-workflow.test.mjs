@@ -72,6 +72,22 @@ function createFakePi(toolNames = ["read", "bash", "edit", "write", "teams"], ac
 		commands,
 		registeredTools,
 		async emit(event, eventObj, ctx) {
+			if (
+				event === "before_agent_start" &&
+				eventObj?.messageType === "user" &&
+				eventObj.__inputSource !== undefined &&
+				eventObj.__inputSource !== null
+			) {
+				const inputEvent = {
+					type: "input",
+					text: eventObj.prompt,
+					images: eventObj.images,
+					source: eventObj.__inputSource,
+				};
+				for (const handler of handlers.get("input") ?? []) {
+					await handler(inputEvent, ctx);
+				}
+			}
 			const list = handlers.get(event) ?? [];
 			let result;
 			for (const handler of list) {
@@ -122,10 +138,15 @@ function makeExtension({ env = {}, config = undefined, tools, activeTools } = {}
 	return fake;
 }
 
-function promptEvent(messageType = "user") {
+function promptEvent(
+	messageType = "user",
+	prompt = messageType === "user" ? "build the feature" : undefined,
+	inputSource = messageType === "user" ? "interactive" : undefined,
+) {
 	return {
 		messageType,
-		prompt: messageType === "user" ? "build the feature" : undefined,
+		prompt,
+		__inputSource: inputSource,
 		systemPrompt: "BASE",
 		systemPromptOptions: { sections: {} },
 	};
@@ -214,13 +235,19 @@ test("(a) prompt section injected in strict and absent in off", async () => {
 	assert.match(section, /severity triage \(trivial\|small\|medium\|large\)/i);
 	assert.match(section, /triageRationale/);
 	assert.match(section, /taskSummary/);
-	assert.match(section, /plan preview.*user feedback/i);
+	assert.match(section, /without another user approval turn/i);
+	assert.match(section, /commit\/push\/PR/);
+	assert.match(section, /unrecoverable board or needing physical intervention/i);
+	assert.match(section, /clearly new scope/i);
+	assert.match(section, /already explicitly authorized/i);
+	assert.match(section, /not a sandbox, security boundary/i);
+	assert.match(section, /model compliance is not guaranteed/i);
 	assert.match(section, /swarm_review/);
 	assert.match(section, /result summary/i);
 	assert.match(section, /raw evidence/i);
 	assert.match(section, /accept\/rework\/escalate/i);
 	assert.match(section, /never self-certify/i);
-	assert.match(section, /re-plan/i);
+	assert.match(section, /in-scope replans/i);
 	assert.match(section, /planRequired:true/);
 	assert.match(section, /plan_approval_request/);
 	assert.match(section, /plan_approve.*plan_reject/i);
@@ -387,7 +414,7 @@ test("(b2) strict blocks bash/codemode before delegation at budget 0; after dele
 	assert.equal((await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx))?.block, true);
 	assert.equal((await ext.emit("tool_call", { toolName: "write", input: { path: "b.ts" } }, ctx))?.block, true);
 	await ext.emit("before_agent_start", promptEvent("user"), ctx);
-	assert.equal((await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx))?.block, true, "new user turn resets delegation");
+	assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx), undefined, "delegation and plan persist across a human turn");
 });
 
 test("(c) settle reminder fires once without bash, suppressed by successful bash after edit", async () => {
@@ -1014,8 +1041,11 @@ test("(o) settle reminder closes online teammates and unfinished tasks", async (
 
 		writeTask("pending");
 		await ext.emit("before_agent_start", promptEvent("user"), ctx);
-		const pending = await ext.emit("agent_before_settle", settleEvent(), ctx);
-		assert.match(pending?.entries.find((entry) => entry.customType === "swarm-workflow-teardown")?.content ?? "", /1 pending task/);
+		assert.equal(await ext.emit("agent_before_settle", settleEvent(), ctx), undefined, "pending-only offline stale tasks need no teardown reminder");
+
+		writeConfig(true);
+		const onlinePending = await ext.emit("agent_before_settle", settleEvent(), ctx);
+		assert.match(onlinePending?.entries.find((entry) => entry.customType === "swarm-workflow-teardown")?.content ?? "", /1 pending task/);
 
 		writeConfig(true);
 		writeTask("completed");
@@ -1204,7 +1234,7 @@ test("(q) multica solo gate: bootstrap bash allowed, pre-plan blocked, swarm_pla
 		assert.match(valid.content[0].text, /Task summary: fix the reported issue/);
 		assert.match(valid.content[0].text, /Goal: fix issue/);
 		assert.match(valid.content[0].text, /Acceptance:/);
-		assert.match(valid.content[0].text, /Plan preview:.*user feedback\/approval/i);
+		assert.match(valid.content[0].text, /Plan recorded:.*without another user approval turn/i);
 		assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx), undefined);
 		assert.equal(await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx), undefined);
 		assert.equal(await ext.emit("tool_call", { toolName: "write", input: { path: "b.ts" } }, ctx), undefined);
@@ -1213,11 +1243,8 @@ test("(q) multica solo gate: bootstrap bash allowed, pre-plan blocked, swarm_pla
 		await ext.commands.get("swarm-gate").handler("", statusCtx);
 		assert.match(statusCtx.notifications.at(-1).message, /planned=true/);
 		await ext.emit("before_agent_start", promptEvent("user"), ctx);
-		const relocked = await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx);
-		assert.equal(relocked?.block, true, "new user turn re-locks");
-		assert.match(relocked.reason, /call swarm_plan first/);
-		const bashRelocked = await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx);
-		assert.equal(bashRelocked?.block, true);
+		assert.equal(await ext.emit("tool_call", { toolName: "edit", input: { path: "a.ts" } }, ctx), undefined, "in-scope work survives a human turn without replanning");
+		assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx), undefined);
 	});
 });
 
@@ -1287,7 +1314,7 @@ const VALID_REVIEW = {
 	rationale: "measured evidence covers the acceptance check",
 };
 
-test("(s) teams strict requires triaged swarm_plan and waits one user feedback turn before delegation", async () => {
+test("(s) teams strict requires triaged swarm_plan and proceeds without a user approval turn", async () => {
 	const ext = makeExtension();
 	const ctx = createCtx();
 	await ext.emit("before_agent_start", promptEvent("user"), ctx);
@@ -1317,45 +1344,28 @@ test("(s) teams strict requires triaged swarm_plan and waits one user feedback t
 	assert.match(pendingPlan.content[0].text, /Goal: deliver the requested change/);
 	assert.match(pendingPlan.content[0].text, /Steps: inspect files \| delegate implementation/);
 	assert.match(pendingPlan.content[0].text, /Acceptance: npm test passes/);
-	assert.match(pendingPlan.content[0].text, /Plan preview:.*user feedback\/approval before execution\/delegation/i);
-	assert.equal(pendingPlan.details.pendingUserFeedback, true);
+	assert.match(pendingPlan.content[0].text, /Plan recorded:.*without another user approval turn/i);
+	assert.equal(pendingPlan.details.pendingUserFeedback, false);
+	assert.match(pendingPlan.content[0].text, /Ask the user only if not already explicitly authorized/i);
 
-	const pendingDelegate = await ext.emit("tool_call", { toolName: "teams", toolCallId: "d1", input: { action: "delegate" } }, ctx);
-	assert.equal(pendingDelegate?.block, true);
-	assert.match(pendingDelegate.reason, /pending user feedback\/approval/i);
-	const pendingBash = await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx);
-	assert.equal(pendingBash?.block, true);
-	assert.match(pendingBash.reason, /pending user feedback\/approval/i);
-	const pendingCode = await ext.emit("tool_call", { toolName: "codemode", input: {} }, ctx);
-	assert.equal(pendingCode?.block, true);
-	assert.match(pendingCode.reason, /pending user feedback\/approval/i);
+	// Routine delegation and tests in the requested scope proceed without another approval turn.
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d1", input: delegateInput(["worker"]) }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "d1", result: delegateResult() }), ctx);
+	assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx), undefined);
+	assert.equal(await ext.emit("tool_call", { toolName: "codemode", input: {} }, ctx), undefined);
+
+	const replan = await planTool.execute("plan-2", { ...TRIAGED_PLAN, goal: "follow-up after feedback" });
+	assert.notEqual(replan.isError, true);
+	assert.equal(replan.details.pendingUserFeedback, false);
+	assert.equal(replan.details.authorizationChanged, false);
+	assert.equal(replan.details.planChanged, true);
 
 	await ext.emit("before_agent_start", promptEvent("user"), ctx);
 	const status = createCtx();
 	await ext.commands.get("swarm-gate").handler("", status);
-	assert.match(status.notifications.at(-1).message, /planned=true/, "plan survives the feedback user turn");
-	assert.match(status.notifications.at(-1).message, /planRequiredWorkers=worker/, "planRequired workers survive the feedback user turn");
-	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d2", input: delegateInput(["worker"]) }, ctx), undefined);
-	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "d2", result: delegateResult() }), ctx);
-	assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx), undefined);
-
-	const replan = await planTool.execute("plan-2", { ...TRIAGED_PLAN, goal: "follow-up after feedback" });
-	assert.notEqual(replan.isError, true);
-	assert.equal(replan.details.pendingUserFeedback, true);
-	const reblockedAssign = await ext.emit("tool_call", { toolName: "teams", toolCallId: "d3", input: { action: "task_assign" } }, ctx);
-	assert.equal(reblockedAssign?.block, true);
-	assert.match(reblockedAssign.reason, /pending user feedback\/approval/i);
-	const reblockedBash = await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx);
-	assert.equal(reblockedBash?.block, true);
-	assert.match(reblockedBash.reason, /pending user feedback\/approval/i);
-
-	await ext.emit("before_agent_start", promptEvent("user"), ctx);
-	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d4", input: delegateInput(["worker"]) }, ctx), undefined);
-
-	await ext.emit("before_agent_start", promptEvent("user"), ctx);
-	const resetBlock = await ext.emit("tool_call", { toolName: "teams", toolCallId: "d5", input: { action: "delegate" } }, ctx);
-	assert.equal(resetBlock?.block, true, "brand-new user turn with no pending preview resets plan");
-	assert.match(resetBlock.reason, /call swarm_plan first/i);
+	assert.match(status.notifications.at(-1).message, /planRequiredWorkers=worker/, "planRequired workers survive the user turn");
+	const afterUserTurn = await ext.emit("tool_call", { toolName: "teams", toolCallId: "d5", input: delegateInput(["worker"]) }, ctx);
+	assert.equal(afterUserTurn, undefined, "recorded plan and delegation survive a human turn");
 });
 
 test("(t) team_done requires an accept swarm_review and new delegation resets review satisfaction", async () => {
@@ -1366,7 +1376,6 @@ test("(t) team_done requires an accept swarm_review and new delegation resets re
 	const reviewTool = ext.registeredTools.get("swarm_review");
 	await spawnPlanRequiredWorker(ext, ctx, { name: "worker", toolCallId: "sp-t1" });
 	await planTool.execute("plan-1", TRIAGED_PLAN);
-	await ext.emit("before_agent_start", promptEvent("user"), ctx);
 	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d1", input: delegateInput(["worker"]) }, ctx), undefined);
 	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "d1", result: delegateResult() }), ctx);
 
@@ -1425,7 +1434,6 @@ test("(u) review settle reminder fires once per turn; warn/off/solo do not requi
 	const planTool = ext.registeredTools.get("swarm_plan");
 	await spawnPlanRequiredWorker(ext, ctx, { name: "worker", toolCallId: "sp-u1" });
 	await planTool.execute("plan-1", TRIAGED_PLAN);
-	await ext.emit("before_agent_start", promptEvent("user"), ctx);
 	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d1", input: delegateInput(["worker"]) }, ctx), undefined);
 	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "d1", result: delegateResult() }), ctx);
 
@@ -1443,7 +1451,6 @@ test("(u) review settle reminder fires once per turn; warn/off/solo do not requi
 
 	await ext.emit("before_agent_start", promptEvent("user"), ctx);
 	await planTool.execute("plan-2", TRIAGED_PLAN);
-	await ext.emit("before_agent_start", promptEvent("user"), ctx);
 	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "d2", input: delegateInput(["worker"]) }, ctx), undefined);
 	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "d2", result: delegateResult() }), ctx);
 	const again = await ext.emit("agent_before_settle", settleEvent(), ctx);
@@ -1539,7 +1546,6 @@ test("(w) strict delegate requires explicit registered assignees and task_assign
 	await ext.emit("before_agent_start", promptEvent("user"), ctx);
 	const planTool = ext.registeredTools.get("swarm_plan");
 	await planTool.execute("plan-w", TRIAGED_PLAN);
-	await ext.emit("before_agent_start", promptEvent("user"), ctx);
 
 	for (const [label, input] of [
 		["missing tasks", { action: "delegate" }],
@@ -1620,7 +1626,6 @@ test("(x) strict concurrent member_spawn tracking is keyed by toolCallId", async
 
 	const planTool = ext.registeredTools.get("swarm_plan");
 	await planTool.execute("plan-x", TRIAGED_PLAN);
-	await ext.emit("before_agent_start", promptEvent("user"), ctx);
 	for (const assignee of ["alpha", "beta"]) {
 		const blocked = await ext.emit(
 			"tool_call",
@@ -1737,7 +1742,7 @@ test("(z2) pre-delegation budget allows N substantive tools then blocks N+1; non
 	const pctx = createCtx();
 	await previewExt.emit("before_agent_start", promptEvent("user"), pctx);
 	await previewExt.registeredTools.get("swarm_plan").execute("p", TRIAGED_PLAN);
-	assert.match((await previewExt.emit("tool_call", { toolName: "bash", input: { command: "ls" } }, pctx))?.reason, /pending user feedback/i);
+	assert.equal(await previewExt.emit("tool_call", { toolName: "bash", input: { command: "ls" } }, pctx), undefined, "routine plan proceeds without an approval wait");
 });
 
 test("(z3) post-delegation substantive calls are allowed and edit/write stay blocked", async () => {
@@ -1921,7 +1926,8 @@ test("(ab) prompt sections cover expensive-op budget, single-writer, first-boot 
 		/systemd-analyze verify/i,
 		/never rebuild\/reflash per small tweak/i,
 		/offline validation/i,
-		/explicit user approval/i,
+		/explicit user authorization/i,
+		/mundane remote operations do not/i,
 		/packaging couplings/i,
 		/version bumps/i,
 		/prebuilt deps/i,
@@ -2073,7 +2079,6 @@ test("(ad) stale guard allows targeting an idle online worker and parallel work 
 			idleCtx,
 		);
 		await idleExt.registeredTools.get("swarm_plan").execute("idle-plan", TRIAGED_PLAN);
-		await idleExt.emit("before_agent_start", promptEvent("user"), idleCtx);
 		assert.equal(
 			await idleExt.emit(
 				"tool_call",
@@ -2132,7 +2137,6 @@ test("(ad) stale guard allows targeting an idle online worker and parallel work 
 			busyCtx,
 		);
 		await busyExt.registeredTools.get("swarm_plan").execute("busy-plan", TRIAGED_PLAN);
-		await busyExt.emit("before_agent_start", promptEvent("user"), busyCtx);
 		assert.equal(
 			await busyExt.emit(
 				"tool_call",
@@ -2241,5 +2245,406 @@ test("(af) stale guard warn mode notifies but allows the action", async () => {
 			undefined,
 		);
 		assert.equal(quietCtx.notifications.length, 0, "disabled warn guard stays quiet");
+	});
+});
+
+test("(ag) synthetic team messages neither grant authorization nor reset the plan", async () => {
+	const ext = makeExtension({ config: { preDelegateBudget: 10 } });
+	const ctx = createCtx();
+	const planTool = ext.registeredTools.get("swarm_plan");
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await planTool.execute("syn-plan", TRIAGED_PLAN);
+	assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx), undefined, "routine work proceeds immediately");
+	for (const command of ["git commit -m x", "git push origin main", "sudo apt install -y x", "curl -X POST https://example.com"]) {
+		assert.equal(
+			await ext.emit("tool_call", { toolName: "bash", input: { command } }, ctx),
+			undefined,
+			`extension does not regex-gate: ${command}; the narrow policy prompt handles authorization`,
+		);
+	}
+	await ext.emit("before_agent_start", promptEvent("user", "[Team DM] worker: hello", "extension"), ctx);
+	await ext.emit("before_agent_start", promptEvent("user", "[Team] worker completed task #1", "extension"), ctx);
+	await spawnPlanRequiredWorker(ext, ctx, { name: "worker", toolCallId: "syn-spawn" });
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "syn-del", input: delegateInput(["worker"]) }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "syn-del", result: delegateResult() }), ctx);
+	await ext.emit("before_agent_start", promptEvent("user", "[Team] worker completed task #1", "extension"), ctx);
+	assert.equal(
+		await ext.emit("tool_call", { toolName: "teams", toolCallId: "syn-del2", input: delegateInput(["worker"]) }, ctx),
+		undefined,
+		"team completion notification must not reset the plan",
+	);
+	await ext.emit("before_agent_start", promptEvent("user", "new task"), ctx);
+	assert.equal(
+		await ext.emit("tool_call", { toolName: "teams", toolCallId: "syn-del3", input: delegateInput(["worker"]) }, ctx),
+		undefined,
+		"extension preserves recorded plan across a human turn rather than micro-approving",
+	);
+});
+
+test("(ah) routine replans need no approval; policy not regex handles effectful actions", async () => {
+	const ext = makeExtension({ config: { preDelegateBudget: 5 } });
+	const ctx = createCtx();
+	const planTool = ext.registeredTools.get("swarm_plan");
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await planTool.execute("ap-1", TRIAGED_PLAN);
+	await spawnPlanRequiredWorker(ext, ctx, { name: "worker", toolCallId: "ap-spawn" });
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "ap-del", input: delegateInput(["worker"]) }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "ap-del", result: delegateResult() }), ctx);
+	const identicalReplan = await planTool.execute("ap-2", TRIAGED_PLAN);
+	assert.equal(identicalReplan.details.pendingUserFeedback, false);
+	assert.equal(identicalReplan.details.authorizationChanged, false);
+	assert.equal(identicalReplan.details.planChanged, false);
+	assert.match(identicalReplan.content[0].text, /same as the recorded plan/i);
+	assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx), undefined);
+	const sideEffectReplan = await planTool.execute("ap-3", {
+		...TRIAGED_PLAN,
+		steps: ["inspect", "delegate", "run destructive side effect"],
+	});
+	assert.equal(sideEffectReplan.details.pendingUserFeedback, false);
+	assert.equal(sideEffectReplan.details.authorizationChanged, false);
+	assert.equal(sideEffectReplan.details.planChanged, true);
+	assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx), undefined);
+	for (const command of ["git commit -m change", "git push origin HEAD:main", "sudo systemctl restart demo", "scp file host:/tmp/x"]) {
+		assert.equal(
+			await ext.emit("tool_call", { toolName: "bash", input: { command } }, ctx),
+			undefined,
+			`no deterministic text/regex authorization or blanket privileged/remote gate: ${command}`,
+		);
+	}
+	await ext.emit("before_agent_start", promptEvent("user", "continue"), ctx);
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "ap-del2", input: delegateInput(["worker"]) }, ctx), undefined, "plan/delegation persist across a human turn");
+	const changed = await planTool.execute("ap-4", { ...TRIAGED_PLAN, goal: "different goal" });
+	assert.equal(changed.details.pendingUserFeedback, false);
+	assert.equal(changed.details.planChanged, true);
+	assert.equal(changed.details.authorizationChanged, false);
+});
+
+test("(ai) progress hard block fires once per milestone and resets count", async () => {
+	const ext = makeExtension({ config: { progressInterval: 2, progressGrace: 1 } });
+	const ctx = createCtx();
+	const history = transcriptWithToolResult();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await ext.registeredTools.get("swarm_plan").execute("pr-plan", TRIAGED_PLAN);
+	await ext.emit("before_agent_start", promptEvent("user", "approved"), ctx);
+	await spawnPlanRequiredWorker(ext, ctx, { name: "worker", toolCallId: "pr-spawn" });
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "pr-del", input: delegateInput(["worker"]) }, ctx);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "pr-del", result: delegateResult() }), ctx);
+	for (let i = 0; i < 2; i += 1) {
+		assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "echo" } }, ctx), undefined);
+		await ext.emit("tool_execution_end", toolEnd("bash"), ctx);
+	}
+	assert.match((await ext.emit("context", { type: "context", messages: history }, ctx))?.messages.at(-1)?.content?.[0]?.text ?? "", /progress checkpoint/i);
+	assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "echo grace" } }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("bash"), ctx);
+	const firstBlock = await ext.emit("tool_call", { toolName: "bash", input: { command: "echo blocked" } }, ctx);
+	assert.equal(firstBlock?.block, true);
+	assert.match(firstBlock.reason, /progress summary/i);
+	assert.doesNotMatch(firstBlock.reason, /next user turn/i);
+	await ext.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "Progress: verified X; unverified Y; next Z." }] } }, ctx);
+	assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "echo continue" } }, ctx), undefined, "one-shot checkpoint does not repeat before the next milestone");
+	await ext.emit("tool_execution_end", toolEnd("bash"), ctx);
+	assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "echo m2a" } }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("bash"), ctx);
+	assert.match((await ext.emit("context", { type: "context", messages: history }, ctx))?.messages.at(-1)?.content?.[0]?.text ?? "", /progress checkpoint/i);
+	assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "echo m2grace" } }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("bash"), ctx);
+	const secondBlock = await ext.emit("tool_call", { toolName: "bash", input: { command: "echo m2blocked" } }, ctx);
+	assert.equal(secondBlock?.block, true, "same gate still fires after a new milestone");
+});
+
+test("(aj) queued/synthetic prompts cannot parse authorization or reset recorded state", async () => {
+	const ext = makeExtension();
+	const ctx = createCtx();
+	const planTool = ext.registeredTools.get("swarm_plan");
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await planTool.execute("io-plan", TRIAGED_PLAN);
+	await spawnPlanRequiredWorker(ext, ctx, { name: "worker", toolCallId: "io-spawn" });
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "io-del", input: delegateInput(["worker"]) }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "io-del", result: delegateResult() }), ctx);
+	const statusOf = async () => {
+		const c = createCtx();
+		await ext.commands.get("swarm-gate").handler("", c);
+		return c.notifications.at(-1).message;
+	};
+	const before = await statusOf();
+	const messages = [
+		["input", { type: "input", text: "   ", source: "interactive" }],
+		["input", { type: "input", text: "approved", source: "interactive", streamingBehavior: "followUp" }],
+		["input", { type: "input", text: "approved", source: "extension" }],
+		["before_agent_start", promptEvent("user", "approved (from extension or automation)", "extension")],
+		["before_agent_start", promptEvent("user", "approved", null)],
+		["before_agent_start", promptEvent("custom")],
+		["message_start", { type: "message_start", message: { role: "user", content: [{ type: "text", text: "approved" }] } }],
+	];
+	for (const [event, payload] of messages) await ext.emit(event, payload, ctx);
+	assert.equal(await statusOf(), before, "message origin/text must not mutate authorization, plan or delegation state");
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "io-del2", input: delegateInput(["worker"]) }, ctx), undefined, "recorded plan and worker registration survive");
+});
+
+test("(ak) routine turns preserve delegation/review and /swarm-approve grants no authorization", async () => {
+	const ext = makeExtension();
+	const ctx = createCtx();
+	const planTool = ext.registeredTools.get("swarm_plan");
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await planTool.execute("rv-plan", TRIAGED_PLAN);
+	await spawnPlanRequiredWorker(ext, ctx, { name: "worker", toolCallId: "rv-spawn" });
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "rv-del", input: delegateInput(["worker"]) }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "rv-del", result: delegateResult() }), ctx);
+	const reviewTool = ext.registeredTools.get("swarm_review");
+	const review = await reviewTool.execute("rv-rev", VALID_REVIEW);
+	assert.notEqual(review.isError, true);
+	const material = await planTool.execute("rv-plan2", { ...TRIAGED_PLAN, steps: ["inspect", "delegate", "new step"] });
+	assert.equal(material.details.pendingUserFeedback, false);
+	assert.equal(material.details.planChanged, true);
+	await ext.emit("before_agent_start", promptEvent("user", "continue routine work"), ctx);
+	const status = createCtx();
+	await ext.commands.get("swarm-gate").handler("", status);
+	assert.match(status.notifications.at(-1).message, /delegated=true/, "routine turn preserves active delegation");
+	const settle = await ext.emit("agent_before_settle", settleEvent(), ctx);
+	assert.notEqual(settle?.entries?.some((entry) => entry.customType === "swarm-workflow-review"), true, "accepted review survives plan and routine turns");
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "rv-done", input: { action: "team_done" } }, ctx), undefined);
+
+	const exp = makeExtension();
+	const ectx = createCtx();
+	await exp.emit("before_agent_start", promptEvent("user"), ectx);
+	await exp.registeredTools.get("swarm_plan").execute("ex-plan", TRIAGED_PLAN);
+	const push = { toolName: "bash", input: { command: "git push origin main" } };
+	assert.equal(await exp.emit("tool_call", push, ectx), undefined, "extension does not regex-gate commit/push; policy handles authorization");
+	const notifyCtx = createCtx();
+	await exp.commands.get("swarm-approve").handler("", notifyCtx);
+	assert.match(notifyCtx.notifications.at(-1).message, /grants no authorization/i);
+	assert.equal(await exp.emit("tool_call", push, ectx), undefined, "command does not create authorization state");
+});
+
+test("(al) progress latch blocks parallel siblings and assistant summary resets it", async () => {
+	const ext = makeExtension({ config: { progressInterval: 1, progressGrace: 0 } });
+	const ctx = createCtx();
+	const history = transcriptWithToolResult();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await ext.registeredTools.get("swarm_plan").execute("pl-plan", TRIAGED_PLAN);
+	await ext.emit("before_agent_start", promptEvent("user", "approved"), ctx);
+	await spawnPlanRequiredWorker(ext, ctx, { name: "worker", toolCallId: "pl-spawn" });
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "pl-del", input: delegateInput(["worker"]) }, ctx);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "pl-del", result: delegateResult() }), ctx);
+	const pre = await ext.emit("tool_call", { toolName: "bash", input: { command: "pre" } }, ctx);
+	assert.equal(pre, undefined);
+	await ext.emit("context", { type: "context", messages: history }, ctx);
+	const sibling1 = await ext.emit("tool_call", { toolName: "bash", toolCallId: "s1", input: { command: "s1" } }, ctx);
+	const sibling2 = await ext.emit("tool_call", { toolName: "bash", toolCallId: "s2", input: { command: "s2" } }, ctx);
+	assert.equal(sibling1?.block, true);
+	assert.equal(sibling2?.block, true, "parallel sibling in the same batch must also be blocked");
+	await ext.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "Progress: done; next step." }] } }, ctx);
+	const afterSummary = await ext.emit("tool_call", { toolName: "bash", input: { command: "after" } }, ctx);
+	assert.equal(afterSummary, undefined, "assistant progress text clears the latch without another user turn");
+	await ext.emit("tool_execution_end", toolEnd("bash"), ctx);
+	const nextWindow = await ext.emit("tool_call", { toolName: "bash", input: { command: "next-window" } }, ctx);
+	assert.equal(nextWindow?.block, true, "next window re-arms the progress gate");
+});
+
+test("(am) interactive/rpc/queued/extension turns preserve plan/delegation without text parsing", async () => {
+	const ext = makeExtension();
+	const ctx = createCtx();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await ext.registeredTools.get("swarm_plan").execute("or-plan", TRIAGED_PLAN);
+	await spawnPlanRequiredWorker(ext, ctx, { name: "worker", toolCallId: "or-spawn" });
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "or-del", input: delegateInput(["worker"]) }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "or-del", result: delegateResult() }), ctx);
+	const statusOf = async () => {
+		const c = createCtx();
+		await ext.commands.get("swarm-gate").handler("", c);
+		return c.notifications.at(-1).message;
+	};
+	const before = await statusOf();
+	const turns = [
+		["input", { type: "input", text: "approved", source: "interactive" }],
+		["input", { type: "input", text: "approved", source: "rpc" }],
+		["input", { type: "input", text: "approved", source: "interactive", streamingBehavior: "followUp" }],
+		["input", { type: "input", text: "approved", source: "extension", streamingBehavior: "followUp" }],
+		["before_agent_start", promptEvent("user", "approve me\n\nCurrent uncommitted changes appended", "interactive")],
+		["before_agent_start", promptEvent("user", "approved", null)],
+		["message_start", { type: "message_start", message: { role: "user", content: [{ type: "text", text: "approved" }] } }],
+	];
+	for (const [event, payload] of turns) {
+		await ext.emit(event, payload, ctx);
+		assert.equal(await statusOf(), before, `${event} must not mutate plan, delegation or counters`);
+	}
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "or-del2", input: delegateInput(["worker"]) }, ctx), undefined, "delegation survives all message origins");
+});
+
+test("(an) compaction preserves in-memory state; extension restart requires a fresh plan", async () => {
+	const ext = makeExtension();
+	const ctx = createCtx();
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await ext.registeredTools.get("swarm_plan").execute("cp-plan", TRIAGED_PLAN);
+	await spawnPlanRequiredWorker(ext, ctx, { name: "worker", toolCallId: "cp-spawn" });
+	await ext.emit("session_before_compact", { type: "session_before_compact", reason: "threshold" }, ctx);
+	await ext.emit("session_compact", { type: "session_compact", reason: "threshold" }, ctx);
+	await ext.emit("before_agent_start", promptEvent("user", "approved", null), ctx);
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "cp-del", input: delegateInput(["worker"]) }, ctx), undefined, "compaction preserves recorded plan and worker registration");
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "cp-del", result: delegateResult() }), ctx);
+	const restarted = makeExtension();
+	const rctx = createCtx();
+	await restarted.emit("before_agent_start", promptEvent("user", "new task"), rctx);
+	const reblocked = await restarted.emit("tool_call", { toolName: "teams", toolCallId: "cp-del2", input: delegateInput(["worker"]) }, rctx);
+	assert.equal(reblocked?.block, true, "extension restart resets in-memory plan and requires a fresh plan");
+	assert.match(reblocked.reason, /call swarm_plan first/i);
+});
+
+test("(ao) material fingerprint covers every plan field; plans never block routine work", async () => {
+	const ext = makeExtension({ config: { preDelegateBudget: 10 } });
+	const ctx = createCtx();
+	const planTool = ext.registeredTools.get("swarm_plan");
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await planTool.execute("mf-plan", TRIAGED_PLAN);
+	const variations = [
+		["goal", { goal: "materially different goal" }],
+		["steps", { steps: ["inspect", "delegate", "run destructive side effect"] }],
+		["taskSummary", { taskSummary: "different summary" }],
+		["triageRationale", { triageRationale: "different rationale" }],
+		["acceptance", { acceptance: ["different acceptance"] }],
+		["nonGoals", { nonGoals: ["new non-goal"] }],
+		["stopCondition", { stopCondition: "stop immediately" }],
+		["expensiveOps", { expensiveOps: ["flash: max 1"] }],
+		["preBuildChecks", { preBuildChecks: ["new pre-build check"] }],
+		["severity", { severity: "large" }],
+	];
+	for (const [field, patch] of variations) {
+		const result = await planTool.execute(`mf-${field}`, { ...TRIAGED_PLAN, ...patch });
+		assert.equal(result.details.authorizationChanged, false, `${field} changes do not alter user authorization`);
+		assert.equal(result.details.planChanged, true, `${field} change is recorded informationally`);
+		assert.equal(result.details.pendingUserFeedback, false, `${field} change is not a routine approval gate`);
+	}
+	assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx), undefined, "routine tests remain allowed");
+	for (const command of ["git commit -m x", "sudo systemctl restart demo", "curl -X POST https://example.com", "scp file host:/tmp/x"]) {
+		assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command } }, ctx), undefined, `no blanket regex gate: ${command}`);
+	}
+});
+
+test("(ap) swarm_progress is observational and preserves plan/delegation/review state", async () => {
+	const ext = makeExtension({ config: { preDelegateBudget: 5, progressInterval: 2, progressGrace: 0 } });
+	const ctx = createCtx();
+	const progressTool = ext.registeredTools.get("swarm_progress");
+	const planTool = ext.registeredTools.get("swarm_plan");
+	assert.ok(progressTool, "swarm_progress must be registered");
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	await planTool.execute("ap-plan", TRIAGED_PLAN);
+	await spawnPlanRequiredWorker(ext, ctx, { name: "worker", toolCallId: "ap-spawn" });
+	assert.equal(await ext.emit("tool_call", { toolName: "teams", toolCallId: "ap-del", input: delegateInput(["worker"]) }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "ap-del", result: delegateResult() }), ctx);
+	const review = await ext.registeredTools.get("swarm_review").execute("ap-review", VALID_REVIEW);
+	assert.equal(review.details.accepted, true);
+	const statusBefore = createCtx();
+	await ext.commands.get("swarm-gate").handler("", statusBefore);
+	const beforeStatus = statusBefore.notifications.at(-1).message;
+	const report = await progressTool.execute("ap-progress", {
+		verified: ["source diff reviewed"],
+		unverified: ["stress tests not run"],
+		nextStep: "run final checks",
+		taskId: 17,
+	});
+	assert.notEqual(report.isError, true);
+	assert.equal(report.details.observational, true);
+	assert.equal(report.details.authorizationChanged, false);
+	assert.equal(report.details.pendingUserFeedback, false);
+	assert.equal(report.details.planned, true);
+	assert.match(report.content[0].text, /authorization unchanged/i);
+	await ext.emit("tool_call", { toolName: "swarm_progress", toolCallId: "ap-pg", input: { verified: ["a"], unverified: [], nextStep: "b" } }, ctx);
+	await ext.emit("tool_execution_end", toolEnd("swarm_progress", { toolCallId: "ap-pg" }), ctx);
+	const statusAfter = createCtx();
+	await ext.commands.get("swarm-gate").handler("", statusAfter);
+	assert.equal(statusAfter.notifications.at(-1).message, beforeStatus, "progress must not change plan, approval, delegation, counters, or gates");
+	const settle = await ext.emit("agent_before_settle", settleEvent(), ctx);
+	assert.notEqual(settle?.entries?.some((entry) => entry.customType === "swarm-workflow-review"), true, "accepted review survives progress");
+	const changed = await planTool.execute("ap-changed", { ...TRIAGED_PLAN, taskSummary: "reworded summary" });
+	assert.equal(changed.details.planChanged, true);
+	assert.equal(changed.details.pendingUserFeedback, false);
+	assert.equal(changed.details.authorizationChanged, false);
+	assert.equal(await ext.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, ctx), undefined, "in-scope plan update still proceeds without extra approval");
+	const afterChange = await progressTool.execute("ap-progress2", { verified: [], unverified: [], nextStep: "continue" });
+	assert.equal(afterChange.details.pendingUserFeedback, false);
+	assert.equal(afterChange.details.authorizationChanged, false);
+});
+
+test("(aq) swarm_progress validation, concurrency, modes and progress-latch isolation", async () => {
+	const ext = makeExtension({ config: { preDelegateBudget: 5, progressInterval: 1, progressGrace: 0 } });
+	const ctx = createCtx();
+	const planTool = ext.registeredTools.get("swarm_plan");
+	const progressTool = ext.registeredTools.get("swarm_progress");
+	await ext.emit("before_agent_start", promptEvent("user"), ctx);
+	const promptSection = ctx.notifications.length;
+	const event = promptEvent("user");
+	await ext.emit("before_agent_start", event, ctx);
+	assert.match(event.systemPromptOptions.sections.swarm_workflow, /swarm_progress/);
+	assert.match(event.systemPromptOptions.sections.swarm_workflow, /model compliance is not guaranteed/i);
+	assert.match(readFileSync(join(repoRoot, "README.md"), "utf8"), /swarm_progress/);
+	assert.match(readFileSync(join(repoRoot, "README.zh-CN.md"), "utf8"), /swarm_progress/);
+	assert.match(readFileSync(join(repoRoot, "skills/reliable-swarm-workflow/SKILL.md"), "utf8"), /swarm_progress/);
+	assert.ok(promptSection >= 0);
+
+	await planTool.execute("aq-plan", TRIAGED_PLAN);
+	await ext.commands.get("swarm-approve").handler("", ctx);
+	await spawnPlanRequiredWorker(ext, ctx, { name: "worker", toolCallId: "aq-spawn" });
+	await ext.emit("tool_call", { toolName: "teams", toolCallId: "aq-del", input: delegateInput(["worker"]) }, ctx);
+	await ext.emit("tool_execution_end", toolEnd("teams", { toolCallId: "aq-del", result: delegateResult() }), ctx);
+
+	assert.equal(await ext.emit("tool_call", { toolName: "bash", toolCallId: "aq-b1", input: { command: "echo 1" } }, ctx), undefined);
+	await ext.emit("tool_execution_end", toolEnd("bash", { toolCallId: "aq-b1" }), ctx);
+	const latched = await ext.emit("tool_call", { toolName: "bash", toolCallId: "aq-b2", input: { command: "echo 2" } }, ctx);
+	assert.equal(latched?.block, true);
+	assert.match(latched.reason, /progress checkpoint/i);
+	assert.equal(await ext.emit("tool_call", { toolName: "swarm_progress", toolCallId: "aq-pc", input: { verified: ["a"], unverified: [], nextStep: "b" } }, ctx), undefined);
+	const [concurrentA, concurrentB] = await Promise.all([
+		progressTool.execute("aq-p1", { verified: ["a"], unverified: ["b"], nextStep: "c" }),
+		progressTool.execute("aq-p2", { verified: ["d"], unverified: [], nextStep: "e", summary: "f", taskId: 2 }),
+	]);
+	assert.notEqual(concurrentA.isError, true);
+	assert.notEqual(concurrentB.isError, true);
+	assert.equal((await ext.emit("tool_call", { toolName: "bash", toolCallId: "aq-b3", input: { command: "echo 3" } }, ctx))?.block, true, "progress calls do not clear the latch");
+	await ext.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "Progress: verified a; next c." }] } }, ctx);
+	assert.equal(await ext.emit("tool_call", { toolName: "bash", toolCallId: "aq-b4", input: { command: "echo 4" } }, ctx), undefined, "visible assistant text clears the latch");
+
+	const invalid = [
+		["missing verified", { unverified: [], nextStep: "x" }],
+		["missing unverified", { verified: [], nextStep: "x" }],
+		["missing nextStep", { verified: [], unverified: [] }],
+		["empty nextStep", { verified: [], unverified: [], nextStep: "  " }],
+		["non-array verified", { verified: "ok", unverified: [], nextStep: "x" }],
+		["empty list entry", { verified: ["ok"], unverified: [" "], nextStep: "x" }],
+		["wrong list item type", { verified: [1], unverified: [], nextStep: "x" }],
+		["empty summary", { verified: [], unverified: [], nextStep: "x", summary: " " }],
+		["empty taskId", { verified: [], unverified: [], nextStep: "x", taskId: " " }],
+		["non-finite taskId", { verified: [], unverified: [], nextStep: "x", taskId: Number.NaN }],
+		["extra field", { verified: [], unverified: [], nextStep: "x", approved: true }],
+		["null params", null],
+		["array params", []],
+	];
+	for (const [label, bad] of invalid) {
+		const result = await progressTool.execute("aq-invalid", bad);
+		assert.equal(result.isError, true, `${label} must be rejected`);
+	}
+	const empty = await progressTool.execute("aq-empty", { verified: [], unverified: [], nextStep: "do work" });
+	assert.notEqual(empty.isError, true, "empty verified/unverified lists are valid");
+
+	const warn = makeExtension({ env: { PI_SWARM_GATE_MODE: "warn" } });
+	const wctx = createCtx();
+	await warn.emit("before_agent_start", promptEvent("user"), wctx);
+	const warnProgress = await warn.registeredTools.get("swarm_progress").execute("w1", { verified: ["w"], unverified: [], nextStep: "next" });
+	assert.notEqual(warnProgress.isError, true);
+	assert.equal(warnProgress.details.planned, false);
+	assert.equal(warnProgress.details.authorizationChanged, false);
+	assert.equal(await warn.emit("tool_call", { toolName: "swarm_progress", input: { verified: [], unverified: [], nextStep: "n" } }, wctx), undefined);
+	const off = makeExtension({ env: { PI_SWARM_GATE_MODE: "off" } });
+	const offProgress = await off.registeredTools.get("swarm_progress").execute("o1", { verified: [], unverified: ["u"], nextStep: "n" });
+	assert.notEqual(offProgress.isError, true);
+	assert.equal(offProgress.details.pendingUserFeedback, false);
+	await withEnv({ MULTICA_TASK_ID: "task-1" }, async () => {
+		const solo = makeExtension({ tools: SOLO_TOOLS });
+		const sctx = createCtx();
+		await solo.emit("before_agent_start", promptEvent("user"), sctx);
+		await solo.registeredTools.get("swarm_plan").execute("s-plan", TRIAGED_PLAN);
+		const soloProgress = await solo.registeredTools.get("swarm_progress").execute("s1", { verified: ["s"], unverified: [], nextStep: "next" });
+		assert.notEqual(soloProgress.isError, true);
+		assert.equal(soloProgress.details.planned, true);
+		assert.equal(soloProgress.details.pendingUserFeedback, false);
 	});
 });
