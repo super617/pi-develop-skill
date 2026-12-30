@@ -141,7 +141,7 @@ function buildPromptSection(defaultModel?: string): string {
 	return [
 		"## Swarm workflow (mandatory, always on)",
 		"These rules apply to every task, including pure Q&A.",
-		"1. Evaluate and decompose requirements; write a plan/contract before editing (goal/non-goals, owned/forbidden files, acceptance checks, budget): first call `swarm_plan` with severity triage (trivial|small|medium|large), triageRationale, restated taskSummary, steps, acceptance. Show the plan preview and wait for user feedback/approval before delegation; re-plan if feedback changes the task. Pure Q&A still evaluates before answering; only trivial answers skip a team; never self-certify results.",
+		"1. Evaluate and decompose requirements; write a plan/contract before editing (goal/non-goals, owned/forbidden files, acceptance checks, budget): first call `swarm_plan` with severity triage (trivial|small|medium|large), triageRationale, restated taskSummary, steps, acceptance. Share the plan preview; routine work in the current request's scope—investigation, reversible edits, tests, plan/progress updates and delegation—and in-scope replans proceed without another user approval turn. Ask the user only when not already explicitly authorized for: commits/pushes/PRs, operations risking an unrecoverable board or needing physical intervention, or clearly new scope. Honor explicit authorization already stated in the current request (for example an authorized commit/push) and do not re-ask; when scope or authorization is unclear, state the assumption conservatively. Agent/worker plan approvals and independent review remain required. Use the observational `swarm_progress` tool (verified/unverified/nextStep) for same-scope updates; it never approves, unlocks, or mutates state. This guard is policy/reminder only, not a sandbox, security boundary, or proof of user intent; model compliance is not guaranteed. Pure Q&A still evaluates before answering; only trivial answers skip a team; never self-certify results.",
 		"2. Iron rule: independent tasks (e.g. debugging, verification, install checks) MUST be parallel-delegated to separate sub-agents; the lead coordinates rather than implements; the lead MUST NOT execute them itself — only read-only planning/contract work and post-delivery diff review/acceptance verification, plus lightweight read-only checks within the pre-delegation budget. In strict mode lead `edit`/`write` stays blocked at all times, even after delegation; `bash`/`codemode`/`ctx_execute`/`ctx_batch` are blocked before delegation after the configured budget (default 3; 0 blocks immediately), and external writes are not covered (workflow guard, not a sandbox or security boundary). Use /swarm-gate warn|off only if the user explicitly asks to override.",
 		"3. Lead and implementing sub-agent discuss disagreements with static analysis (source/diff/type checks, no speculation) and reach consensus before implementing changes. Mark unresolved items OPEN or BLOCKED; never resolve by rank.",
 		"4. " + modelLine,
@@ -153,7 +153,7 @@ function buildPromptSection(defaultModel?: string): string {
 		"10. After each worker reports, call `swarm_review` with worker, result summary, raw evidence, accept/rework/escalate judgment and rationale before team_done or the final answer.",
 		"11. Strict teams mode: spawn workers only with `teams({action:\"member_spawn\", name:\"...\", planRequired:true})` and delegate tasks only with explicit registered assignees. Wait for each worker's `plan_approval_request`, review the plan, and call `plan_approve` or `plan_reject` until consensus; workers stay read-only until approved. Workers message the lead via `team_message` for clarification; task packets list allowed scope and any out-of-plan/consequential side-effect action that must be messaged to the lead and agreed before execution.",
 		"12. If the `teams` tool is absent from the available tools, tell the user delegation is unavailable instead of doing the work yourself.",
-		"13. Expensive/side-effecting ops (builds, flashes, deploys, long test suites, package rebuilds): declare a budget in `swarm_plan` (`expensiveOps` e.g. `build: max 1`, `flash: max 1`) and `preBuildChecks`; freeze the design and get plan approval before the first build; run offline checks (unit tests, self-test matrix, static checks such as `bash -n` / `systemd-analyze verify`) first; never rebuild/reflash per small tweak; if a build/verify fails, go back to offline validation and report instead of starting another expensive cycle; exceeding the budget needs explicit user approval; check packaging couplings (version bumps, prebuilt deps, full-rebuild triggers) before building.",
+		"13. Expensive/side-effecting ops (builds, flashes, deploys, long test suites, package rebuilds): declare a budget in `swarm_plan` (`expensiveOps` e.g. `build: max 1`, `flash: max 1`) and `preBuildChecks`; freeze the design and run offline checks (unit tests, self-test matrix, static checks such as `bash -n` / `systemd-analyze verify`) before expensive builds; no plan approval turn is required for routine builds and tests; never rebuild/reflash per small tweak; if a build/verify fails, go back to offline validation and report instead of starting another cycle; stop at the budget and report verified/unverified; check packaging couplings (version bumps, prebuilt deps, full-rebuild triggers) before building; commit/push/PR and board-unrecoverable or physical-intervention actions need explicit user authorization when not already granted; ordinary in-scope builds, tests and mundane remote operations do not.",
 		"14. One active writer per tree/device: before handoff kill/suspend old workers and verify no stray build processes remain; never start a build if another worker or process may still be running one. Stale idle online workers are blocked from new spawns/delegations until shut down (member_shutdown/member_kill) or the team is closed (team_done).",
 		"15. First-run/first-boot state: defaults are transitional; if behavior depends on setup (timezone/locale/account/region), make it react to later config changes (watcher/trigger) and test both before-setup and after-setup states. Call out boot-only logic as a risk.",
 		"16. Stop condition: when the plan's `stopCondition` is met or an expensive budget is exhausted, stop and report verified/unverified instead of looping.",
@@ -167,11 +167,11 @@ function buildSoloPromptSection(defaultModel?: string): string {
 		"1. Before any edit/write/codemode or non-bootstrap bash, decompose the task by calling `swarm_plan` with required severity (trivial|small|medium|large), triageRationale, taskSummary, a non-empty goal, steps, and acceptance checks (optional non-goals).",
 		"   Read-only multica issue inspection commands (`multica issue get`, `comment list`, `children`, `runs`, `timeline`, etc.) are allowed before planning; all other bash and edit/write/codemode are blocked until `swarm_plan` succeeds.",
 		"2. Keep the plan grounded in the issue and repository; read files before writing.",
-		"3. Execute the plan solo with real commands; verify with functional, stress, and regression checks you run yourself.",
-		"4. Report progress at milestones (verified facts / unverified / next step); do not silently chain many tool calls. Solo/multica only reminds, never hard-blocks.",
+		"3. Execute the plan solo with real commands; verify with functional, stress, and regression checks you run yourself. Routine in-scope investigation, reversible edits, tests, plan/progress updates and mundane remote operations need no additional user approval. Ask the user only when not already explicitly authorized for commit/push/PR, unrecoverable board risk or physical intervention, or clearly new scope; honor authorization already stated in the request and state assumptions conservatively.",
+		"4. Report progress at milestones using `swarm_progress` (verified/unverified/nextStep) for same-scope updates instead of re-planning; it is observational only and never approves or unlocks. Solo/multica only reminds, never hard-blocks.",
 		"5. Report verified vs unverified items and any limits; never claim unmeasured results.",
 		"6. Do not create child issues just to satisfy this workflow; follow multica-platform skill rules if applicable and split only when its sub-issue criteria are met.",
-		"7. Expensive/side-effecting ops (builds, flashes, deploys, long test suites, package rebuilds): declare a budget in `swarm_plan` (`expensiveOps` e.g. `build: max 1`, `flash: max 1`) and `preBuildChecks`; freeze the design and get plan approval before the first build; run offline checks (unit tests, self-test matrix, static checks such as `bash -n` / `systemd-analyze verify`) first; never rebuild/reflash per small tweak; if a build/verify fails, go back to offline validation and report instead of starting another expensive cycle; exceeding the budget needs explicit user approval; check packaging couplings (version bumps, prebuilt deps, full-rebuild triggers) before building.",
+		"7. Expensive/side-effecting ops (builds, flashes, deploys, long test suites, package rebuilds): declare a budget in `swarm_plan` (`expensiveOps` e.g. `build: max 1`, `flash: max 1`) and `preBuildChecks`; freeze the design and run offline checks (unit tests, self-test matrix, static checks such as `bash -n` / `systemd-analyze verify`) before expensive builds; no plan approval turn is required for routine builds and tests; never rebuild/reflash per small tweak; if a build/verify fails, go back to offline validation and report instead of starting another cycle; stop at the budget and report verified/unverified; check packaging couplings (version bumps, prebuilt deps, full-rebuild triggers) before building; commit/push/PR and board-unrecoverable or physical-intervention actions need explicit user authorization when not already granted; ordinary in-scope builds, tests and mundane remote operations do not.",
 		"8. One active writer per tree/device: before handoff kill/suspend old workers and verify no stray build processes remain; never start a build if another worker or process may still be running one.",
 		"9. First-run/first-boot state: defaults are transitional; if behavior depends on setup (timezone/locale/account/region), make it react to later config changes (watcher/trigger) and test both before-setup and after-setup states. Call out boot-only logic as a risk.",
 		"10. Stop condition: when the plan's `stopCondition` is met or an expensive budget is exhausted, stop and report verified/unverified instead of looping.",
@@ -319,6 +319,38 @@ function hasUnresolvedToolCalls(messages: any[]): boolean {
 	return batchIds.some((id) => !resolved.has(id));
 }
 
+interface PlanRecord {
+	severity: string;
+	triageRationale: string;
+	taskSummary: string;
+	goal: string;
+	steps: string[];
+	acceptance: string[];
+	nonGoals: string[];
+	stopCondition?: string;
+	expensiveOps: string[];
+	preBuildChecks: string[];
+}
+
+function planFingerprint(plan: PlanRecord): string {
+	return JSON.stringify({
+		severity: plan.severity,
+		triageRationale: plan.triageRationale,
+		taskSummary: plan.taskSummary,
+		goal: plan.goal,
+		steps: plan.steps,
+		acceptance: plan.acceptance,
+		nonGoals: plan.nonGoals,
+		stopCondition: plan.stopCondition ?? "",
+		expensiveOps: plan.expensiveOps,
+		preBuildChecks: plan.preBuildChecks,
+	});
+}
+
+function isMaterialPlanChange(previous: PlanRecord, next: PlanRecord): boolean {
+	return planFingerprint(previous) !== planFingerprint(next);
+}
+
 interface TeamState {
 	onlineWorkers: number;
 	pending: number;
@@ -427,21 +459,7 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 	let sessionMode: GateMode | undefined;
 	let multicaDetected = false;
 	let planned = false;
-	let planRecord:
-		| {
-				severity: string;
-				triageRationale: string;
-				taskSummary: string;
-				goal: string;
-				steps: string[];
-				acceptance: string[];
-				nonGoals: string[];
-				stopCondition?: string;
-				expensiveOps: string[];
-				preBuildChecks: string[];
-			}
-		| undefined;
-	let pendingPlanPreview = false;
+	let planRecord: PlanRecord | undefined;
 	let lastReview:
 		| { worker: string; taskId?: string | number; resultSummary: string; evidence: string; judgment: string; rationale: string }
 		| undefined;
@@ -458,6 +476,9 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 	let preDelegateCalls = 0;
 	let progressCount = 0;
 	let progressReminderPending = false;
+	let progressCheckpointActive = false;
+	let progressCheckpointLatched = false;
+	let progressBlockedCalls = 0;
 	let anonEditSeq = 0;
 	const pendingTeamsCalls = new Map<string, string>();
 	const pendingPlanRequiredSpawns = new Map<string, boolean>();
@@ -489,39 +510,12 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 		return effectiveMode() === "strict" && multicaActive(undefined, ctx) && !teamsAvailable();
 	}
 
-	function resetRuntimeState(): void {
-		delegated = false;
-		edited = false;
-		editedSinceVerify = false;
-		reminded = false;
-		teardownReminded = false;
-		warnNotified = false;
-		nonTeamCalls = 0;
-		reanchorPending = false;
-		preDelegateCalls = 0;
-		progressCount = 0;
-		progressReminderPending = false;
-		reviewAccepted = false;
-		reviewReminded = false;
-		pendingTeamsCalls.clear();
-		pendingPlanRequiredSpawns.clear();
-		pendingEdits.clear();
-	}
-
-	function resetTurnState(): void {
-		planned = false;
-		planRecord = undefined;
-		pendingPlanPreview = false;
-		lastReview = undefined;
-		resetRuntimeState();
-	}
-
 	if (typeof pi.registerTool === "function") {
 		pi.registerTool({
 			name: "swarm_plan",
 			label: "Swarm Plan",
 			description: "Record a triaged, decomposed task plan (severity, triage rationale, task summary, goal, steps, acceptance) before acting or delegating.",
-			promptSnippet: "Record severity triage and the decomposed task plan; show the preview and wait for user feedback",
+			promptSnippet: "Record severity triage and the decomposed task plan; routine work in the user's request scope needs no extra approval",
 			parameters: {
 				type: "object",
 				properties: {
@@ -623,9 +617,10 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 				if (!acceptance) {
 					return { isError: true, content: [{ type: "text", text: "Invalid swarm_plan: acceptance must be a non-empty array of non-empty strings." }] };
 				}
+				const previousPlan = planRecord;
 				planned = true;
 				planRecord = { severity, triageRationale, taskSummary, goal, steps, acceptance, nonGoals, stopCondition, expensiveOps, preBuildChecks };
-				if (teamsAvailable() && effectiveMode() === "strict") pendingPlanPreview = true;
+				const materialChange = previousPlan ? isMaterialPlanChange(previousPlan, planRecord) : true;
 				const lines = [
 					`Plan recorded (severity: ${severity}; ${steps.length} step(s), ${acceptance.length} acceptance check(s)).`,
 					`Severity: ${severity}`,
@@ -638,7 +633,9 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 					...(preBuildChecks.length ? [`Pre-build checks: ${preBuildChecks.join("; ")}`] : []),
 					`Steps: ${steps.join(" | ")}`,
 					`Acceptance: ${acceptance.join(" | ")}`,
-					"Plan preview: share this plan with the user and wait for user feedback/approval before execution/delegation.",
+					...(!previousPlan || materialChange
+						? ["Plan recorded: share the preview; routine investigation, reversible edits, tests, plan/progress updates and delegation in the current request's scope—including in-scope replans—proceed without another user approval turn. Ask the user only if not already explicitly authorized for commit/push/PR, unrecoverable board risk or physical intervention, or clearly new scope; honor authorization already stated in the request. Agent plan approvals and independent review remain required."]
+						: ["Plan update: same as the recorded plan; routine work continues without another approval turn."]),
 				];
 				return {
 					content: [{ type: "text", text: lines.join("\n") }],
@@ -654,7 +651,90 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 						stopCondition,
 						expensiveOps,
 						preBuildChecks,
-						pendingUserFeedback: pendingPlanPreview,
+						pendingUserFeedback: false,
+						authorizationChanged: false,
+						planChanged: materialChange,
+					},
+				};
+			},
+		});
+		pi.registerTool({
+			name: "swarm_progress",
+			label: "Swarm Progress",
+			description: "Report same-scope execution progress (verified, unverified, nextStep) without modifying plans, approval, delegation, reviews, progress gates, or tool gates.",
+			promptSnippet: "Report within-scope execution progress without re-planning or changing approval",
+			parameters: {
+				type: "object",
+				properties: {
+					verified: { type: "array", items: { type: "string", minLength: 1 } },
+					unverified: { type: "array", items: { type: "string", minLength: 1 } },
+					nextStep: { type: "string", minLength: 1 },
+					summary: { type: "string", minLength: 1 },
+					taskId: { anyOf: [{ type: "string", minLength: 1 }, { type: "number" }] },
+				},
+				required: ["verified", "unverified", "nextStep"],
+				additionalProperties: false,
+			} as any,
+			async execute(_toolCallId: string, params: any) {
+				if (!params || typeof params !== "object" || Array.isArray(params)) {
+					return { isError: true, content: [{ type: "text", text: "Invalid swarm_progress: parameters must be an object." }] };
+				}
+				const allowedKeys = new Set(["verified", "unverified", "nextStep", "summary", "taskId"]);
+				const extraKeys = Object.keys(params).filter((key) => !allowedKeys.has(key));
+				if (extraKeys.length > 0) {
+					return { isError: true, content: [{ type: "text", text: `Invalid swarm_progress: unknown field(s): ${extraKeys.join(", ")}.` }] };
+				}
+				const normalizeList = (value: unknown, field: string): string[] | { error: string } => {
+					if (!Array.isArray(value)) return { error: `Invalid swarm_progress: ${field} must be an array of non-empty strings.` };
+					const out: string[] = [];
+					for (const item of value) {
+						if (typeof item !== "string" || !item.trim()) return { error: `Invalid swarm_progress: ${field} entries must be non-empty strings.` };
+						out.push(item.trim());
+					}
+					return out;
+				};
+				const verified = normalizeList(params.verified, "verified");
+				if (!Array.isArray(verified)) return { isError: true, content: [{ type: "text", text: verified.error }] };
+				const unverified = normalizeList(params.unverified, "unverified");
+				if (!Array.isArray(unverified)) return { isError: true, content: [{ type: "text", text: unverified.error }] };
+				if (typeof params.nextStep !== "string" || !params.nextStep.trim()) {
+					return { isError: true, content: [{ type: "text", text: "Invalid swarm_progress: nextStep is required and must be non-empty." }] };
+				}
+				const nextStep = params.nextStep.trim();
+				let summary: string | undefined;
+				if (params.summary !== undefined) {
+					if (typeof params.summary !== "string" || !params.summary.trim()) {
+						return { isError: true, content: [{ type: "text", text: "Invalid swarm_progress: summary must be non-empty when provided." }] };
+					}
+					summary = params.summary.trim();
+				}
+				let taskId: string | number | undefined;
+				if (params.taskId !== undefined) {
+					if (typeof params.taskId === "string" && params.taskId.trim()) taskId = params.taskId.trim();
+					else if (typeof params.taskId === "number" && Number.isFinite(params.taskId)) taskId = params.taskId;
+					else return { isError: true, content: [{ type: "text", text: "Invalid swarm_progress: taskId must be a non-empty string or finite number when provided." }] };
+				}
+				const lines = [
+					"Progress recorded (observational only; authorization unchanged).",
+					...(taskId !== undefined ? [`Task ID: ${taskId}`] : []),
+					...(summary ? [`Summary: ${summary}`] : []),
+					`Verified: ${verified.join("; ")}`,
+					`Unverified: ${unverified.join("; ")}`,
+					`Next step: ${nextStep}`,
+				];
+				return {
+					content: [{ type: "text", text: lines.join("\n") }],
+					details: {
+						recorded: true,
+						observational: true,
+						authorizationChanged: false,
+						pendingUserFeedback: false,
+						planned,
+						verified,
+						unverified,
+						nextStep,
+						...(summary !== undefined ? { summary } : {}),
+						...(taskId !== undefined ? { taskId } : {}),
 					},
 				};
 			},
@@ -725,6 +805,36 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 		});
 	}
 
+	pi.registerCommand("swarm-approve", {
+		description: "Explain that routine work needs no approval and only listed out-of-scope actions need user confirmation",
+		handler: async (_args: string, ctx: any) => {
+			notify(
+				ctx,
+				"No approval gate is pending: routine in-scope work proceeds without user approval. Ask the user only for commit/push/PR unless already authorized, unrecoverable board risk or physical intervention, or clearly new scope; this command grants no authorization.",
+			);
+		},
+	});
+
+	pi.on("input", (event: any) => {
+		if (event?.streamingBehavior !== undefined) return undefined;
+		const source = typeof event?.source === "string" ? event.source : "";
+		if (source !== "interactive" && source !== "rpc") return undefined;
+		const text = typeof event?.text === "string" ? event.text.trim() : "";
+		if (!text) return undefined;
+		reminded = false;
+		teardownReminded = false;
+		warnNotified = false;
+		nonTeamCalls = 0;
+		reanchorPending = false;
+		preDelegateCalls = 0;
+		progressCount = 0;
+		progressReminderPending = false;
+		progressCheckpointActive = false;
+		progressCheckpointLatched = false;
+		progressBlockedCalls = 0;
+		return undefined;
+	});
+
 	pi.on("before_agent_start", (event: any, ctx: any) => {
 		const mode = effectiveMode();
 		if (hasMulticaMarkers(multicaCwd(event, ctx), event?.prompt)) multicaDetected = true;
@@ -734,14 +844,6 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 			if (sections) delete sections.swarm_workflow;
 		} else if (sections) {
 			sections.swarm_workflow = solo ? buildSoloPromptSection(defaultModel) : buildPromptSection(defaultModel);
-		}
-		if (event?.messageType === "user") {
-			if (pendingPlanPreview) {
-				pendingPlanPreview = false;
-				resetRuntimeState();
-			} else {
-				resetTurnState();
-			}
 		}
 	});
 
@@ -755,7 +857,10 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 			if (!delegated) preDelegateCalls += 1;
 			if (progressInterval > 0) {
 				progressCount += 1;
-				if (progressCount === progressInterval) progressReminderPending = true;
+				if (progressCount === progressInterval) {
+					progressReminderPending = true;
+					progressCheckpointActive = true;
+				}
 			}
 		};
 		const coverage =
@@ -799,13 +904,7 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 					if (!planned) {
 						return {
 							block: true,
-							reason: `Swarm gate (strict): teams ${action} is blocked until a plan is recorded. Call swarm_plan first with severity (trivial|small|medium|large), triageRationale, taskSummary, steps and acceptance; then show the plan preview and wait for user feedback/approval before delegating. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks to override.`,
-						};
-					}
-					if (pendingPlanPreview) {
-						return {
-							block: true,
-							reason: `Swarm gate (strict): the plan preview is pending user feedback/approval. Show the plan preview to the user and wait for the next user message before delegating or running substantive bash/codemode; call swarm_plan again if the task changes. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks to override.`,
+							reason: `Swarm gate (strict): teams ${action} is blocked until a plan is recorded. Call swarm_plan first with severity (trivial|small|medium|large), triageRationale, taskSummary, steps and acceptance; routine work in the user's request scope then proceeds without another approval turn. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks to override.`,
 						};
 					}
 					if (action === "delegate") {
@@ -871,12 +970,6 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 					reason: `Swarm gate (strict): lead edit/write is blocked at all times, even after delegation. Lead must not implement; delegate the change to a sub-agent via the \`teams\` tool, then review the diff and verify. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks the lead to edit directly.`,
 				};
 			}
-			if (pendingPlanPreview) {
-				return {
-					block: true,
-					reason: `Swarm gate (strict): the plan preview is pending user feedback/approval. Show the plan preview to the user and wait for the next user message before delegation, substantive bash or codemode. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks to override.`,
-				};
-			}
 			if (isSubstantive && !delegated) {
 				if (preDelegateBudget > 0 && preDelegateCalls < preDelegateBudget) {
 					recordSubstantiveCall();
@@ -889,11 +982,23 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 			}
 			if (isSubstantive) {
 				const interactive = !soloMode(ctx) && !multicaActive(undefined, ctx);
-				if (interactive && progressInterval > 0 && progressCount >= progressInterval + progressGrace) {
-					return {
-						block: true,
-						reason: `Swarm gate (strict): progress checkpoint required after ${progressCount} substantive call(s). Stop and send the user a concise progress summary (verified facts, unverified items, next step) before more substantive tools; read/review/plan calls remain allowed and the next user turn resumes execution. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks to override.`,
-					};
+				if (interactive && progressInterval > 0) {
+					if (progressCheckpointLatched) {
+						return {
+							block: true,
+							reason: `Swarm gate (strict): progress checkpoint pending after ${progressBlockedCalls} substantive call(s). Report a concise progress summary to the user (verified facts, unverified items, next step) before more substantive tools; read/review/plan calls remain allowed. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks to override.`,
+						};
+					}
+					if (progressCount >= progressInterval + progressGrace) {
+						progressBlockedCalls = progressCount;
+						progressCount = 0;
+						progressReminderPending = false;
+						progressCheckpointLatched = true;
+						return {
+							block: true,
+							reason: `Swarm gate (strict): progress checkpoint required after ${progressBlockedCalls} substantive call(s). Report a concise progress summary to the user (verified facts, unverified items, next step), then continue; read/review/plan calls remain allowed and this checkpoint fires once per milestone. ${coverage} Use /swarm-gate warn|off only if the user explicitly asks to override.`,
+						};
+					}
 				}
 				recordSubstantiveCall();
 			}
@@ -917,6 +1022,7 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("tool_execution_end", (event: any) => {
+		if (event?.toolName === "swarm_progress") return undefined;
 		const toolCallId = typeof event?.toolCallId === "string" ? event.toolCallId : undefined;
 		const pendingAction = toolCallId ? pendingTeamsCalls.get(toolCallId) : undefined;
 		const pendingPlanRequired = toolCallId ? pendingPlanRequiredSpawns.get(toolCallId) : undefined;
@@ -954,6 +1060,9 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 				preDelegateCalls = 0;
 				progressCount = 0;
 				progressReminderPending = false;
+				progressCheckpointActive = false;
+				progressCheckpointLatched = false;
+				progressBlockedCalls = 0;
 				reviewAccepted = false;
 				reviewReminded = false;
 				lastReview = undefined;
@@ -1011,6 +1120,23 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 		return { messages: [...messages, ...additions] };
 	});
 
+	pi.on("message_end", (event: any) => {
+		if (effectiveMode() === "off" || (!progressCheckpointActive && !progressCheckpointLatched)) return undefined;
+		const message = event?.message;
+		if (message?.role !== "assistant" || !Array.isArray(message.content)) return undefined;
+		const hasProgressText = message.content.some(
+			(block: any) => block?.type === "text" && typeof block.text === "string" && block.text.trim().length > 0,
+		);
+		if (hasProgressText) {
+			progressCount = 0;
+			progressReminderPending = false;
+			progressCheckpointActive = false;
+			progressCheckpointLatched = false;
+			progressBlockedCalls = 0;
+		}
+		return undefined;
+	});
+
 	pi.on("agent_before_settle", (event: any, ctx: any) => {
 		const mode = effectiveMode();
 		if (mode === "off") return undefined;
@@ -1044,7 +1170,7 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 		}
 		if (!teardownReminded && teamsAvailable()) {
 			const state = readTeamState(ctx?.sessionManager?.getSessionId?.());
-			if (state.onlineWorkers > 0 || state.pending > 0 || state.inProgress > 0) {
+			if (state.onlineWorkers > 0 || state.inProgress > 0) {
 				teardownReminded = true;
 				additions.push({
 					type: "custom_message",
@@ -1105,7 +1231,6 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 				pendingEdits.clear();
 				planned = false;
 				planRecord = undefined;
-				pendingPlanPreview = false;
 				lastReview = undefined;
 				reviewAccepted = false;
 				reviewReminded = false;
@@ -1118,6 +1243,9 @@ export default function swarmWorkflowExtension(pi: ExtensionAPI): void {
 				preDelegateCalls = 0;
 				progressCount = 0;
 				progressReminderPending = false;
+				progressCheckpointActive = false;
+				progressCheckpointLatched = false;
+				progressBlockedCalls = 0;
 				pendingTeamsCalls.clear();
 				pendingPlanRequiredSpawns.clear();
 				planRequiredWorkers.clear();

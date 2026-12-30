@@ -741,9 +741,14 @@ sh install.sh
   自己实现，并在里程碑处汇报进度（已验证 / 未验证 / 下一步）。委派前必须先调用
   `swarm_plan`，提供必需的严重度分诊（`trivial`/`small`/`medium`/`large`）、
   分诊依据 `triageRationale`、复述的任务摘要 `taskSummary`、目标、步骤和验收项；
-  规划成功后会进入计划预览等待态：必须向用户展示计划预览，并在下一条用户消息
-  给出反馈/批准前继续阻止委派及实质性 `bash`/`codemode`；重新规划会再次要求
-  一轮用户反馈。严格 teams 模式还强制每个 worker 都必须以 `planRequired:true`
+  计划仅作信息记录。当前范围内的常规调查、可逆编辑、测试、计划/进度更新、委派及
+  范围内重新规划都无需额外用户批准回合。人类、排队和扩展/合成消息绝不会被解析为
+  授权，也不会重置已记录的计划/委派/评审状态；`/swarm-approve` 仅说明策略，不授予
+  任何授权。窄策略只在用户尚未明确授权时询问以下三类：commit/push/PR、可能造成
+  板卡不可恢复风险或需要人工物理干预、显然的新范围；请求中已写明的授权应直接遵守。
+  扩展不使用正则或命令分类器拦截 commit/push、`sudo`、远程或设备命令；它是工作流
+  提醒，不是沙盒、安全边界或用户意图证明。严格 teams 模式还强制每个
+  worker 都必须以 `planRequired:true`
   派生：缺少该参数的 `member_spawn` 会被阻止，且 `delegate`/`task_assign`
   只有在每个任务都有已通过 plan-required 模式派生的显式 assignee 时才放行
   （不允许 `delegate` 自动补派生）。worker 在计划获批前保持只读：主 agent 必须
@@ -757,8 +762,14 @@ sh install.sh
   计划外/有后果的操作依赖任务指令、`team_message`/主 agent 审阅与
   `swarm_review`，并非逐项强制的沙盒，因为 worker 不会加载此扩展。若编辑后未
   跟随成功的 `bash` 检查，它还会发出提示性提醒；若委派后没有已接受的评审，
-  结束前会发出评审提醒；任务结束时若仍有 teammate 在线或任务未完成，也会发出
-  关闭团队的提醒。这些是工作流强制约束，不是对计划、反馈或评审语义正确性的保证。
+  结束前会发出评审提醒；任务结束时若仍有 teammate 在线或有 in_progress 任务，
+  会发出关闭团队的提醒（所有 worker 离线、仅剩 pending 陈旧任务时不强制回合）。
+  这些是工作流强制约束，不是对计划、反馈或评审语义正确性的保证。
+  观测性工具 `swarm_progress` 接受结构化的 `verified`/`unverified` 字符串列表、
+  `nextStep`，以及可选 `summary`/`taskId`（`additionalProperties:false`）。同一
+  范围的执行进展应使用它而非重新规划；它并发安全，不会修改计划、授权、委派、
+  评审、进度计数或门禁，也不会批准任何操作。计划变更仅以 `planChanged` 信息报告，
+  不会形成笼统的批准等待；不保证模型一定遵守提示。
 - `warn`：从不阻止，仍跟踪委派/编辑状态并发出提醒。
 - `off`：禁用提示段及所有门禁行为。
 
@@ -770,10 +781,12 @@ sh install.sh
 
 实质性调用也按用户轮次计数（新用户轮次和成功委派后清零）。达到
 `progressInterval`（默认 10）时注入简洁的进度汇报提醒；再允许
-`progressGrace`（默认 3）次调用后，交互式 strict 模式会硬阻止下一次实质性调用，
-直到主 agent 向用户汇报。将 `PI_SWARM_PROGRESS_INTERVAL` / `progressInterval`
-设为 `0` 可禁用，`PI_SWARM_PROGRESS_GRACE` / `progressGrace` 可调节宽限次数。
-单人/Multica 和 warn 模式只提醒、不硬阻止。
+`progressGrace`（默认 3）次调用后，交互式 strict 模式会硬阻止下一次实质性调用并
+挂起进度闩锁，同一 assistant 并行批次内其余实质性兄弟调用也会被阻止；该闩锁仅在
+assistant 发送含进度文本的消息、成功委派或人类用户回合时清除并清零计数，下一里程碑
+会重新生效且无需等待新用户回合即可继续。将 `PI_SWARM_PROGRESS_INTERVAL` /
+`progressInterval` 设为 `0` 可禁用，`PI_SWARM_PROGRESS_GRACE` / `progressGrace`
+可调节宽限次数。单人/Multica 和 warn 模式只提醒、不硬阻止。
 
 `swarm_plan` 还支持可选字段 `stopCondition`、`expensiveOps`（字符串或字符串
 数组，例如 `build: max 1`、`flash: max 1`）与 `preBuildChecks`（字符串或字符串
@@ -798,7 +811,7 @@ strict 模式下，在 `teams` 的 `delegate`/`task_assign`/`member_spawn` 调�
 禁用；warn 模式只通知、不阻止。
 
 在即将结束本轮前，扩展还会读取 `<agentDir>/teams/<sessionId>` 中的当前
-会话团队状态。如果仍有 teammate 在线，或存在 pending/in_progress 任务，
+会话团队状态。如果仍有 teammate 在线，或存在 in_progress 任务，
 会追加一条提醒，要求核对 `member_status` 并用 `teams({action:"team_done"})`
 关闭团队（仅需强行越过 in-progress 任务时使用 `all:true`），避免主 agent
 在子 agent 仍存活时结束；`/team cleanup` 只用于删除团队目录或 worktree。
