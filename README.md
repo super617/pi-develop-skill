@@ -638,10 +638,14 @@ What the workflow does not guarantee:
 ├── extensions/swarm-workflow.ts              # always-on swarm gate extension
 ├── extensions/advisor.ts                     # explicit advisor command/tool
 ├── extensions/advisor-core.mjs               # pure advisor logic
+├── extensions/engineering-discipline.ts      # file placement/module hard gate
+├── extensions/engineering-discipline-core.mjs # pure placement-gate logic
 ├── tests/swarm-workflow.test.mjs             # extension tests (node --test)
 ├── tests/advisor-core.test.mjs               # advisor tests (node --test)
+├── tests/engineering-discipline.test.mjs     # placement-gate tests
 ├── skills/reliable-swarm-workflow/SKILL.md   # the skill (English)
 ├── docs/advisor.md                           # advisor extension usage
+├── docs/engineering-discipline.md            # placement-gate usage
 ├── docs/workflow.html                        # standalone visual guide
 ├── README.md
 ├── README.zh-CN.md
@@ -956,6 +960,25 @@ Install or update with `pi install git:github.com/super617/pi-develop-skill`
 (or pin a branch/commit with `@<ref>` when the change is not on `main` yet),
 then start a new session or run `/reload`. See
 [docs/advisor.md](docs/advisor.md) for details, safety limits, and tests.
+
+## Engineering discipline extension
+
+The package also ships an always-on engineering discipline gate with highest
+prompt priority. Before `edit`/`write`, the session must read an existing
+placement convention (`AGENTS.md`, `README.md`, `docs/*.md`, skills, etc.) or
+bootstrap one when none exists. Creating a new file additionally requires a
+`placement_check` call naming the path, purpose, owner, and reason so file
+placement and module boundaries are explicit. The gate is a policy guard, not a
+sandbox, and blocks only `edit`/`write`; arbitrary writes through `bash` remain
+out of scope.
+
+```text
+/engineering-discipline [status|on|off]
+```
+
+Set `PI_ENGINEERING_DISCIPLINE=off` (or `0`) to disable it. See
+[docs/engineering-discipline.md](docs/engineering-discipline.md) for the full
+rule table, `placement_check` fields, and limits.
 
 ## Using the skill
 

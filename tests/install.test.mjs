@@ -145,7 +145,11 @@ function readState(stateFile) {
 test("package manifest does not embed teams or reference node_modules", () => {
   const pkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
   assert.equal(pkg.dependencies?.["@tmustier/pi-agent-teams"], undefined);
-  assert.deepEqual(pkg.pi.extensions, ["./extensions/swarm-workflow.ts", "./extensions/advisor.ts"]);
+  assert.deepEqual(pkg.pi.extensions, [
+    "./extensions/swarm-workflow.ts",
+    "./extensions/advisor.ts",
+    "./extensions/engineering-discipline.ts",
+  ]);
   assert.deepEqual(pkg.pi.skills, ["./skills"]);
   assert.ok(!JSON.stringify(pkg).includes("node_modules"));
   assert.ok(!JSON.stringify(pkg).includes("@tmustier/pi-agent-teams"));
